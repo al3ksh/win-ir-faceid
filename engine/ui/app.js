@@ -1264,8 +1264,13 @@
   async function refreshBootstrapData() {
     const a = api();
     if (!a) return;
+    const wasLoaded = !state.bootstrap || state.bootstrap.config_loaded !== false;
     const boot = await a.get_bootstrap();
     state.bootstrap = boot;
+    if (!wasLoaded) {
+      renderSecurityConfig(boot.config);
+      applyConfigLoaded(boot.config_loaded !== false);
+    }
     state.profiles = boot.profiles || [];
     renderProfileDatalist();
     renderAccountSection();
@@ -1294,13 +1299,8 @@
     renderProfileDatalist();
     renderAccountSection();
 
-    const cfg = boot.config || {};
-    els.toggleOpenEyes.checked = Boolean(cfg.require_open_eyes);
-    els.toggleMotion.checked = Boolean(cfg.require_motion);
-    const thresh = Number(cfg.threshold ?? 0.65).toFixed(2);
-    els.thresholdSlider.value = thresh;
-    els.thresholdValue.textContent = thresh;
-    renderLockoutControls(cfg.max_failed_attempts ?? 5, cfg.max_failed_attempts_limit ?? 10);
+    renderSecurityConfig(boot.config);
+    applyConfigLoaded(boot.config_loaded !== false);
 
     renderFeedMode(boot.feed_mode || "subtract");
     renderModelsRow(Boolean(boot.models_ready), null);
@@ -1311,6 +1311,31 @@
       boot.has_ir_camera !== undefined
         ? Boolean(boot.has_ir_camera)
         : state.cameras.some((c) => c.is_ir === true);
+  }
+
+  function renderSecurityConfig(config) {
+    const cfg = config || {};
+    els.toggleOpenEyes.checked = Boolean(cfg.require_open_eyes);
+    els.toggleMotion.checked = Boolean(cfg.require_motion);
+    const thresh = Number(cfg.threshold ?? 0.65).toFixed(2);
+    els.thresholdSlider.value = thresh;
+    els.thresholdValue.textContent = thresh;
+    renderLockoutControls(cfg.max_failed_attempts ?? 5, cfg.max_failed_attempts_limit ?? 10);
+  }
+
+  // Until the service answers, the controls only hold defaults: keep them read-only and retry.
+  function applyConfigLoaded(loaded) {
+    [
+      els.toggleOpenEyes,
+      els.toggleMotion,
+      els.thresholdSlider,
+      els.toggleLockout,
+      els.lockoutSlider,
+    ].forEach((el) => {
+      el.disabled = !loaded;
+      el.title = loaded ? "" : "Waiting for the Face ID service...";
+    });
+    if (!loaded) setTimeout(refreshBootstrapData, 3000);
   }
 
   // 0 = lockout off; otherwise the number of failed face scans before Face ID locks.
@@ -1336,9 +1361,15 @@
     const res = await a.update_config(threshold, requireMotion, requireOpenEyes, currentLockoutLimit());
     if (res && res.ok) {
       renderServiceStatus(res.service_status, res.config_dirty);
+      if (state.bootstrap) state.bootstrap.config = { ...state.bootstrap.config, ...res.config };
       if (res.config && res.config.max_failed_attempts !== undefined) {
         renderLockoutControls(res.config.max_failed_attempts);
       }
+    } else {
+      // Nothing was saved: put the controls back so they never show a setting that is not active.
+      const saved = (res && res.config) || (state.bootstrap && state.bootstrap.config);
+      renderSecurityConfig(saved);
+      showFeedback((res && res.error) || "Could not save security settings.", "error", 6000);
     }
   }
 

@@ -1851,3 +1851,60 @@ def test_enroll_pose_gating_waits_calibrates_and_relaxes(
         assert ctrl.get_state()["enroll"]["count"] >= 3
     finally:
         ctrl.shutdown()
+
+
+class _FlakyConfigStore:
+    """Service-backed store whose service is unreachable until ``online`` is set."""
+
+    def __init__(self) -> None:
+        self.online = False
+        self.fail_save = False
+        self.saved: list = []
+
+    def list_users(self) -> list:
+        return []
+
+    def load_config(self):
+        from engine.store import ServiceConfig
+
+        if not self.online:
+            raise OSError("pipe unavailable")
+        return ServiceConfig(threshold=0.75, require_motion=True, max_failed_attempts=1)
+
+    def save_config(self, cfg):
+        if self.fail_save:
+            raise OSError("pipe unavailable")
+        self.saved.append(cfg)
+        return cfg
+
+
+def test_update_config_never_overwrites_settings_that_were_not_loaded() -> None:
+    from engine.gui_app import WinIRFaceIDController
+
+    store = _FlakyConfigStore()
+    ctrl = WinIRFaceIDController(store=store)
+    assert ctrl.get_bootstrap()["config_loaded"] is False
+    assert ctrl.update_config(0.65, False, False, 5)["ok"] is False
+
+    store.online = True
+    res = ctrl.update_config(0.65, False, False, 5)
+    assert res["ok"] is False
+    assert store.saved == []
+    assert res["config"]["max_failed_attempts"] == 1
+
+    assert ctrl.get_bootstrap()["config_loaded"] is True
+    assert ctrl.update_config(0.75, True, False, 2)["ok"] is True
+    assert store.saved[0].max_failed_attempts == 2
+
+
+def test_update_config_failed_save_returns_settings_in_force() -> None:
+    from engine.gui_app import WinIRFaceIDController
+
+    store = _FlakyConfigStore()
+    store.online = True
+    store.fail_save = True
+    ctrl = WinIRFaceIDController(store=store)
+    res = ctrl.update_config(0.75, True, False, 0)
+    assert res["ok"] is False
+    assert res["error"]
+    assert res["config"]["max_failed_attempts"] == 1

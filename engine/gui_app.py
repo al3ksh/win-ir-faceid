@@ -932,14 +932,10 @@ class WinIRFaceIDController:
         self._shutting_down = False
 
         self._config: ServiceConfig = ServiceConfig()
-        if self._service_config:
-            try:
-                self._config = self._store.load_config()
-            except Exception as exc:
-                logger.warning("Could not load settings from service: %s", exc)
-        else:
-            self._config = load_service_config(self._config_path)
-        self._config.threshold = clamp_service_threshold(self._config.threshold)
+        # False while self._config only holds defaults because the service did not answer:
+        # those must never be shown as, or saved over, the real settings.
+        self._config_loaded = False
+        self._ensure_config_loaded()
         self._config_dirty = False
 
         self._mode: str = "standby"
@@ -1779,8 +1775,38 @@ class WinIRFaceIDController:
     # Public JS API methods
     # ------------------------------------------------------------------
 
+    def _ensure_config_loaded(self) -> bool:
+        """Load the settings unless already loaded. Returns False if the service is unreachable."""
+        with self._lock:
+            if self._config_loaded:
+                return True
+        if self._service_config:
+            try:
+                cfg = self._store.load_config()
+            except Exception as exc:
+                logger.warning("Could not load settings from service: %s", exc)
+                return False
+        else:
+            cfg = load_service_config(self._config_path)
+        cfg.threshold = clamp_service_threshold(cfg.threshold)
+        with self._lock:
+            self._config = cfg
+            self._config_loaded = True
+        return True
+
+    def _config_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "threshold": float(self._config.threshold),
+                "require_motion": bool(self._config.require_motion),
+                "require_open_eyes": bool(self._config.require_open_eyes),
+                "max_failed_attempts": int(self._config.max_failed_attempts),
+                "max_failed_attempts_limit": MAX_FAILED_ATTEMPTS_LIMIT,
+            }
+
     def get_bootstrap(self) -> dict[str, Any]:
         """Return initial UI bootstrap state without ever exposing plaintext passwords."""
+        config_loaded = self._ensure_config_loaded()
         profiles = self._serialize_profiles()
         os_user = os.environ.get("USERNAME", "").strip()
         if os_user:
@@ -1791,13 +1817,7 @@ class WinIRFaceIDController:
             active_user = "User"
 
         with self._lock:
-            config = {
-                "threshold": float(self._config.threshold),
-                "require_motion": bool(self._config.require_motion),
-                "require_open_eyes": bool(self._config.require_open_eyes),
-                "max_failed_attempts": int(self._config.max_failed_attempts),
-                "max_failed_attempts_limit": MAX_FAILED_ATTEMPTS_LIMIT,
-            }
+            config = self._config_snapshot()
             config_dirty = self._config_dirty
             feed_mode = self._feed_mode
             selected_camera_idx = self._selected_camera_idx
@@ -1818,6 +1838,7 @@ class WinIRFaceIDController:
             # so the UI locks the username field to the signed-in user.
             "username_locked": callable(getattr(self._store, "is_owner", None)),
             "config": config,
+            "config_loaded": config_loaded,
             "models_ready": self._models_ready(),
             "service_status": self._service_status_provider(),
             "config_dirty": config_dirty,
@@ -2089,7 +2110,20 @@ class WinIRFaceIDController:
         """Persist updated ServiceConfig to data/service_config.json.
 
         ``max_failed_attempts`` of ``None`` keeps the current Face ID lockout limit.
+        A failed save returns the settings still in force so the UI can show them again.
         """
+        with self._lock:
+            was_loaded = self._config_loaded
+        if not was_loaded:
+            # The caller's values were based on defaults; saving them would overwrite the
+            # real settings the user never got to see.
+            if self._ensure_config_loaded():
+                return {
+                    "ok": False,
+                    "error": "Settings were still loading. Please make the change again.",
+                    "config": self._config_snapshot(),
+                }
+            return {"ok": False, "error": "Face ID service is not responding. Nothing was saved."}
         clean_thresh = clamp_service_threshold(float(threshold))
         if max_failed_attempts is None:
             with self._lock:
@@ -2109,7 +2143,7 @@ class WinIRFaceIDController:
                 msg = _store_error_message(exc)
                 if isinstance(exc, ServiceRequestError) and exc.reason == "forbidden":
                     msg = "Only administrators can change verification settings."
-                return {"ok": False, "error": msg}
+                return {"ok": False, "error": msg, "config": self._config_snapshot()}
         else:
             save_service_config(cfg, self._config_path)
         svc_status = self._service_status_provider()
