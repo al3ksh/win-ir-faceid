@@ -214,6 +214,7 @@ class IRFaceVerifier:
         """Run active IR verification and return a protocol response dictionary."""
         candidates = self._get_candidates(username)
         if not candidates:
+            logger.info("Face scan requested for '%s', who has no enrolled face.", username)
             return {"status": "failed", "reason": "no_enrolled_faces"}
 
         try:
@@ -696,6 +697,7 @@ def _apply_lockout(
     status = result.get("status")
     reason = result.get("reason")
     if status == "matched":
+        logger.info("Face scan matched '%s'.", result.get("username", ""))
         lockout.record_success()
         return result
     if status == "failed" and face_detected and reason in ("timeout", "cancelled"):
