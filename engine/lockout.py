@@ -1,13 +1,14 @@
 """Persistent Face ID lockout after too many failed scans (phone-style).
 
-After ``max_failed_attempts`` failed face scans the WinIRFaceID service refuses every
-further ``verify`` request until a Windows session is unlocked (or signed in) with
-another method: PIN, fingerprint, or password. The state lives in
+After ``max_failed_attempts`` failed face scans for an account the WinIRFaceID service
+refuses every further ``verify`` request for it until that account's Windows session is
+unlocked with another method: PIN, fingerprint, or password. The state lives in
 ``data/biometric_lockout.json`` (SYSTEM/Administrators only), so it survives service
 restarts and reboots.
 
-Only scans in which a face was actually detected count as failures, so a scan that
-times out with nobody in front of the camera never locks anyone out.
+A scan in which a face was detected counts as a failure. A scan without a face counts
+only if the user started it by hand and the camera delivered frames, so an empty chair or
+a dead camera never locks anyone out.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import ctypes.wintypes as wintypes
 import json
 import logging
 import threading
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -37,47 +39,91 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _user_key(username: str) -> str:
+    """Normalize an account name; ``""`` is the global entry that applies to everyone."""
+    return (username or "").strip().casefold()
+
+
+@dataclass
+class _Entry:
+    failed_attempts: int = 0
+    locked: bool = False
+    locked_at: str | None = None
+
+    @property
+    def empty(self) -> bool:
+        return self.failed_attempts == 0 and not self.locked
+
+
+def _parse_entry(raw: Any) -> _Entry:
+    if not isinstance(raw, dict):
+        raise ValueError("lockout entry is not an object")
+    attempts = raw.get("failed_attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        raise ValueError("invalid failed_attempts")
+    locked = raw.get("locked")
+    if not isinstance(locked, bool):
+        raise ValueError("invalid locked flag")
+    locked_at = raw.get("locked_at")
+    return _Entry(attempts, locked, str(locked_at) if locked_at else None)
+
+
+def _parse_state(raw: Any) -> dict[str, _Entry]:
+    if not isinstance(raw, dict):
+        raise ValueError("lockout state is not an object")
+    if "version" not in raw and "users" not in raw:
+        # Version 1 had one counter for the whole machine: keep applying it to everyone.
+        entry = _parse_entry(raw)
+        return {} if entry.empty else {"": entry}
+    version = raw.get("version")
+    users = raw.get("users")
+    if isinstance(version, bool) or version != 2 or not isinstance(users, dict):
+        raise ValueError("unsupported lockout state")
+    entries: dict[str, _Entry] = {}
+    for name, value in users.items():
+        entry = _parse_entry(value)
+        if entry.empty:
+            continue
+        other = entries.get(_user_key(name))
+        if other is not None:
+            entry = _Entry(
+                max(entry.failed_attempts, other.failed_attempts),
+                entry.locked or other.locked,
+                entry.locked_at or other.locked_at,
+            )
+        entries[_user_key(name)] = entry
+    return entries
+
+
 class BiometricLockout:
-    """Thread-safe failed-scan counter with a lock flag persisted to disk."""
+    """Thread-safe per-account failed-scan counters and lock flags persisted to disk.
+
+    The global entry (key ``""``) applies to every account. It holds scans without a
+    username, a state file from the machine-wide format, and the fail-closed lock.
+    """
 
     def __init__(self, path: Path | str | None = None) -> None:
         self.path = Path(path) if path is not None else get_default_lockout_path()
         self._lock = threading.Lock()
-        self._failed_attempts = 0
-        self._locked = False
-        self._locked_at: str | None = None
+        self._users: dict[str, _Entry] = {}
         self._load()
 
     def _load(self) -> None:
         if not self.path.is_file():
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("lockout state is not an object")
-            attempts = raw.get("failed_attempts", 0)
-            if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
-                raise ValueError("invalid failed_attempts")
-            locked = raw.get("locked", False)
-            if not isinstance(locked, bool):
-                raise ValueError("invalid locked flag")
-            locked_at = raw.get("locked_at")
-            self._failed_attempts = attempts
-            self._locked = locked
-            self._locked_at = str(locked_at) if locked_at else None
+            self._users = _parse_state(json.loads(self.path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError) as exc:
             # Fail closed: a damaged state file must not silently re-enable Face ID.
             # Unlocking Windows with PIN / fingerprint / password clears it again.
             logger.warning("Unreadable lockout state '%s' (%s); treating Face ID as locked.", self.path, exc)
-            self._failed_attempts = 0
-            self._locked = True
-            self._locked_at = _utc_now_iso()
+            self._users = {"": _Entry(locked=True, locked_at=_utc_now_iso())}
 
     def _save_locked(self) -> None:
+        self._users = {name: e for name, e in self._users.items() if not e.empty}
         payload = {
-            "failed_attempts": int(self._failed_attempts),
-            "locked": bool(self._locked),
-            "locked_at": self._locked_at,
+            "version": 2,
+            "users": {name: asdict(e) for name, e in self._users.items()},
         }
         try:
             _atomic_write_bytes(
@@ -88,60 +134,83 @@ class BiometricLockout:
         except OSError as exc:
             logger.error("Failed to persist lockout state '%s': %s", self.path, exc)
 
-    def status(self) -> dict[str, Any]:
+    def _entries_locked(self, key: str) -> list[_Entry]:
+        """The stored entries that apply to *key*: its own and the global one."""
+        return [self._users[k] for k in dict.fromkeys((key, "")) if k in self._users]
+
+    def status(self, username: str) -> dict[str, Any]:
         with self._lock:
+            entries = self._entries_locked(_user_key(username))
             return {
-                "locked": self._locked,
-                "failed_attempts": self._failed_attempts,
-                "locked_at": self._locked_at,
+                "locked": any(e.locked for e in entries),
+                "failed_attempts": sum(e.failed_attempts for e in entries),
+                "locked_at": next((e.locked_at for e in entries if e.locked_at), None),
             }
 
-    def is_locked(self) -> bool:
+    def is_locked(self, username: str) -> bool:
         with self._lock:
-            return self._locked
+            return any(e.locked for e in self._entries_locked(_user_key(username)))
 
-    def record_failure(self, max_attempts: int) -> bool:
-        """Count one failed scan. Returns True when Face ID is (now) locked."""
+    def any_locked(self) -> bool:
+        with self._lock:
+            return any(e.locked for e in self._users.values())
+
+    def record_failure(self, username: str, max_attempts: int) -> bool:
+        """Count one failed scan. Returns True when Face ID is (now) locked for *username*."""
+        key = _user_key(username)
         with self._lock:
             if max_attempts <= 0:
-                return self._locked
-            self._failed_attempts += 1
-            if self._failed_attempts >= max_attempts and not self._locked:
-                self._locked = True
-                self._locked_at = _utc_now_iso()
+                return any(e.locked for e in self._entries_locked(key))
+            own = self._users.setdefault(key, _Entry())
+            own.failed_attempts += 1
+            entries = self._entries_locked(key)
+            total = sum(e.failed_attempts for e in entries)
+            locked = any(e.locked for e in entries)
+            if total >= max_attempts and not locked:
+                own.locked = locked = True
+                own.locked_at = _utc_now_iso()
                 logger.warning(
-                    "Face ID locked after %d failed scan(s); another sign-in method is required.",
-                    self._failed_attempts,
+                    "Face ID locked for '%s' after %d failed scan(s); another sign-in method is required.",
+                    username,
+                    total,
                 )
             self._save_locked()
-            return self._locked
+            return locked
 
-    def record_success(self) -> None:
-        """A face match resets the failed-scan counter."""
+    def record_success(self, username: str) -> None:
+        """A face match resets the failed-scan counter, never a lock."""
         with self._lock:
-            if self._failed_attempts == 0 and not self._locked:
+            entries = self._entries_locked(_user_key(username))
+            previous_attempts = sum(e.failed_attempts for e in entries)
+            if previous_attempts == 0:
                 return
-            previous_attempts = self._failed_attempts
-            self._failed_attempts = 0
+            for entry in entries:
+                entry.failed_attempts = 0
             self._save_locked()
-        logger.info("Failed-scan counter reset from %d (face matched).", previous_attempts)
+        logger.info(
+            "Failed-scan counter for '%s' reset from %d (face matched).", username, previous_attempts
+        )
 
-    def reset(self, reason: str = "") -> None:
+    def reset(self, username: str, reason: str = "") -> None:
         """Clear the counter and the lock (Windows was unlocked with another method)."""
+        key = _user_key(username)
         with self._lock:
-            if self._failed_attempts == 0 and not self._locked:
+            entries = self._entries_locked(key)
+            if not entries:
                 return
-            was_locked = self._locked
-            previous_attempts = self._failed_attempts
-            self._failed_attempts = 0
-            self._locked = False
-            self._locked_at = None
+            was_locked = any(e.locked for e in entries)
+            previous_attempts = sum(e.failed_attempts for e in entries)
+            self._users.pop(key, None)
+            self._users.pop("", None)
             self._save_locked()
         if was_locked:
-            logger.info("Face ID lockout cleared (%s).", reason or "reset")
+            logger.info("Face ID lockout cleared for '%s' (%s).", username, reason or "reset")
         else:
             logger.info(
-                "Failed-scan counter reset from %d (%s).", previous_attempts, reason or "reset"
+                "Failed-scan counter for '%s' reset from %d (%s).",
+                username,
+                previous_attempts,
+                reason or "reset",
             )
 
 
@@ -169,8 +238,8 @@ class _WTS_SESSION_INFOW(ctypes.Structure):
     ]
 
 
-def list_user_sessions() -> dict[int, bool]:
-    """Map session ID -> True if unlocked, for every session with a signed-in user.
+def list_user_sessions() -> dict[int, tuple[str, bool]]:
+    """Map session ID -> (username, unlocked), for every session with a signed-in user.
 
     Disconnected sessions (fast user switching) are reported as locked: getting back
     into one requires authenticating again, exactly like unlocking a locked desktop.
@@ -182,7 +251,7 @@ def list_user_sessions() -> dict[int, bool]:
         wintypes.HANDLE(_WTS_CURRENT_SERVER_HANDLE), 0, 1, ctypes.byref(p_info), ctypes.byref(count)
     ):
         raise ctypes.WinError()
-    sessions: dict[int, bool] = {}
+    sessions: dict[int, tuple[str, bool]] = {}
     try:
         for i in range(count.value):
             info = p_info[i]
@@ -206,7 +275,8 @@ def list_user_sessions() -> dict[int, bool]:
                 username = username.split("\x00", 1)[0]
                 if username:
                     sessions[int(info.SessionId)] = (
-                        info.State == _WTS_ACTIVE and flags == _WTS_SESSIONSTATE_UNLOCK
+                        username,
+                        info.State == _WTS_ACTIVE and flags == _WTS_SESSIONSTATE_UNLOCK,
                     )
             finally:
                 wtsapi.WTSFreeMemory(buf)
@@ -216,7 +286,7 @@ def list_user_sessions() -> dict[int, bool]:
 
 
 class SessionUnlockWatcher:
-    """Clears the lockout when a session this watcher saw *locked* becomes unlocked.
+    """Clears a user's lockout when their session seen *locked* by this watcher is unlocked.
 
     While Face ID is locked, the WinIRFaceID tile cannot sign anyone in, so unlocking a
     locked desktop proves the user authenticated with PIN, fingerprint, or password.
@@ -231,12 +301,12 @@ class SessionUnlockWatcher:
         lockout: BiometricLockout,
         *,
         poll_interval: float = 1.5,
-        session_lister: Callable[[], dict[int, bool]] | None = None,
+        session_lister: Callable[[], dict[int, tuple[str, bool]]] | None = None,
     ) -> None:
         self._lockout = lockout
         self._poll_interval = poll_interval
         self._lister = session_lister or list_user_sessions
-        self._seen_locked: set[int] = set()
+        self._seen_locked: dict[int, str] = {}  # session ID -> username when seen locked
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -246,17 +316,18 @@ class SessionUnlockWatcher:
         except OSError as exc:
             logger.debug("Session enumeration failed: %s", exc)
             return
-        unlocked_again = False
-        for session_id, unlocked in current.items():
+        unlocked_again: list[str] = []
+        for session_id, (username, unlocked) in current.items():
             if not unlocked:
-                self._seen_locked.add(session_id)
-            elif session_id in self._seen_locked:
-                self._seen_locked.discard(session_id)
-                unlocked_again = True
+                self._seen_locked[session_id] = _user_key(username)
+            # A session ID that now belongs to someone else is a new session.
+            elif self._seen_locked.pop(session_id, None) == _user_key(username):
+                unlocked_again.append(username)
         # Forget signed-out sessions: a reused session ID must be seen locked again.
-        self._seen_locked.intersection_update(current)
-        if unlocked_again:
-            self._lockout.reset("Windows session unlocked")
+        for session_id in set(self._seen_locked) - set(current):
+            del self._seen_locked[session_id]
+        for username in unlocked_again:
+            self._lockout.reset(username, "Windows session unlocked")
 
     def _run(self) -> None:
         while not self._stop.is_set():

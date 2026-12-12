@@ -854,6 +854,7 @@ def test_ir_face_verifier_require_motion_blocks_static_and_passes_on_motion(tmp_
         "status": "failed",
         "reason": "timeout",
         "face_detected": True,
+        "frames_seen": True,
     }
 
     # Now verify 3D head motion triggers consecutive matches
@@ -939,6 +940,7 @@ def test_ir_face_verifier_require_open_eyes_rejects_closed_and_matches_open(tmp_
         "status": "failed",
         "reason": "timeout",
         "face_detected": True,
+        "frames_seen": True,
     }
 
     # Combined require_motion + require_open_eyes: blink (open -> closed -> open -> open)
@@ -997,8 +999,30 @@ def test_ir_face_verifier_no_enrolled_cancel_and_camera_error(tmp_path: Path) ->
         "status": "failed",
         "reason": "cancelled",
         "face_detected": False,
+        "frames_seen": False,
     }
     worker.stop.assert_called_once()
+
+    # Frames without any face are reported, so a manual retry can be counted
+    worker_blank = MagicMock()
+    worker_blank.error = None
+    worker_blank.get_ir_pair.return_value = _make_pair_from_diff(
+        np.zeros((480, 640, 3), dtype=np.uint8), timestamp=1.0
+    )
+    rec_blank = MagicMock()
+    rec_blank.detect_largest.return_value = None
+    verifier_blank = IRFaceVerifier(
+        store,
+        recognizer=rec_blank,
+        camera_discoverer=lambda: [dummy_cam],
+        worker_factory=lambda **_kw: worker_blank,
+    )
+    assert verifier_blank.verify(timeout_ms=100) == {
+        "status": "failed",
+        "reason": "timeout",
+        "face_detected": False,
+        "frames_seen": True,
+    }
 
     # Worker error path
     worker_err = MagicMock()

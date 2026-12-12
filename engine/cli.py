@@ -319,7 +319,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         f"(service_mode={bool(args.service)}, enrolled_users={enrolled_count}, "
         f"threshold={threshold:.2f}, require_motion={require_motion}, "
         f"require_open_eyes={require_open_eyes}, "
-        f"face_id_locked={lockout.is_locked() if lockout is not None else 'n/a'})"
+        f"face_id_locked={lockout.any_locked() if lockout is not None else 'n/a'})"
     )
     logger.info(startup_msg)
     print(startup_msg, flush=True)

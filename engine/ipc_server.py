@@ -233,16 +233,22 @@ class IRFaceVerifier:
         consecutive_user: str | None = None
         consecutive_count = 0
         motion_tracker = TemporalLivenessTracker() if self.require_motion else None
-        # Set once any face reaches liveness / matching: only such scans count as failed
-        # attempts for the lockout, so an empty room never locks anyone out.
+        # Both feed the lockout (see _apply_lockout): whether any face reached liveness /
+        # matching, and whether the camera delivered any frame pair at all.
         face_detected = False
+        frames_seen = False
 
         try:
             worker.start()
 
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
-                    return {"status": "failed", "reason": "cancelled", "face_detected": face_detected}
+                    return {
+                        "status": "failed",
+                        "reason": "cancelled",
+                        "face_detected": face_detected,
+                        "frames_seen": frames_seen,
+                    }
 
                 worker_err = getattr(worker, "error", None)
                 if worker_err:
@@ -257,6 +263,7 @@ class IRFaceVerifier:
                 if pair is None:
                     time.sleep(0.02)
                     continue
+                frames_seen = True
 
                 if last_timestamp is not None and pair.timestamp == last_timestamp:
                     time.sleep(0.02)
@@ -355,7 +362,12 @@ class IRFaceVerifier:
                     consecutive_user = None
                     consecutive_count = 0
 
-            return {"status": "failed", "reason": "timeout", "face_detected": face_detected}
+            return {
+                "status": "failed",
+                "reason": "timeout",
+                "face_detected": face_detected,
+                "frames_seen": frames_seen,
+            }
         except Exception as exc:
             logger.exception("Unexpected verification error: %s", exc)
             return {"status": "failed", "reason": "camera_error"}
@@ -687,34 +699,59 @@ def _apply_lockout(
     result: Any,
     lockout: BiometricLockout | None,
     max_attempts: int,
+    username: str,
+    manual: bool,
 ) -> Any:
     """Update the failed-scan counter from a verify result and strip internal fields."""
     if not isinstance(result, dict):
         return result
     face_detected = bool(result.pop("face_detected", False))
+    frames_seen = bool(result.pop("frames_seen", False))
     if lockout is None or max_attempts <= 0:
         return result
     status = result.get("status")
     reason = result.get("reason")
     if status == "matched":
-        logger.info("Face scan matched '%s'.", result.get("username", ""))
-        lockout.record_success()
-        return result
-    if status == "failed" and face_detected and reason in ("timeout", "cancelled"):
-        locked = lockout.record_failure(max_attempts)
-        logger.info(
-            "Face scan failed (%s, face seen); failed scans %d/%d.",
-            reason,
-            lockout.status()["failed_attempts"],
-            max_attempts,
-        )
-        if locked:
-            # The scan that hits the limit already reports the lockout to the tile.
+        matched = str(result.get("username", ""))
+        # A request without a username can match an account that is locked.
+        if lockout.is_locked(matched):
+            logger.info("Face scan matched '%s', who is locked out.", matched)
             return _fail(LOCKED_OUT_REASON)
-    elif status == "failed" and reason in ("timeout", "cancelled"):
-        logger.info("Face scan failed (%s, no face seen); not counted toward lockout.", reason)
-    elif status == "failed":
+        logger.info("Face scan matched '%s'.", matched)
+        lockout.record_success(matched)
+        return result
+    if status != "failed":
+        return result
+    if reason not in ("timeout", "cancelled"):
         logger.info("Face scan failed (%s); not counted toward lockout.", reason)
+        return result
+
+    if face_detected:
+        case = "face seen"
+    elif reason == "timeout" and manual and frames_seen:
+        case = "manual retry, no face seen"
+    else:
+        if not frames_seen:
+            why = "no camera frames"
+        elif not manual:
+            why = "automatic scan, no face seen"
+        else:
+            why = "cancelled, no face seen"
+        logger.info("Face scan failed (%s, %s); not counted toward lockout.", reason, why)
+        return result
+
+    locked = lockout.record_failure(username, max_attempts)
+    logger.info(
+        "Face scan failed for '%s' (%s, %s); failed scans %d/%d.",
+        username,
+        reason,
+        case,
+        lockout.status(username)["failed_attempts"],
+        max_attempts,
+    )
+    if locked:
+        # The scan that hits the limit already reports the lockout to the tile.
+        return _fail(LOCKED_OUT_REASON)
     return result
 
 
@@ -775,10 +812,15 @@ def handle_request(
             return _fail("bad_request")
         timeout_ms = min(timeout_ms, 60000)
 
+        # True only when the user pressed the tile's retry button.
+        manual = msg.get("manual", False)
+        if not isinstance(manual, bool):
+            return _fail("bad_request")
+
         max_attempts = 0
         if lockout is not None:
             max_attempts = load_service_config(config_path).max_failed_attempts
-            if max_attempts > 0 and lockout.is_locked():
+            if max_attempts > 0 and lockout.is_locked(username):
                 return _fail(LOCKED_OUT_REASON)
 
         active_verifier = verifier if verifier is not None else IRFaceVerifier(store)
@@ -796,7 +838,7 @@ def handle_request(
             )
         else:
             return _fail("camera_error")
-        return _apply_lockout(result, lockout, max_attempts)
+        return _apply_lockout(result, lockout, max_attempts, username, manual)
 
     if cmd in _MANAGEMENT_COMMANDS:
         if client is None:
