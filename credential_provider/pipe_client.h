@@ -88,14 +88,16 @@ struct VerifyResult
 // Queries the WinIRFaceID Named Pipe server with {"cmd":"ping"}.
 PingResult Ping(DWORD timeoutMs = 2000, HANDLE cancelEvent = nullptr);
 
-// Requests face verification via {"cmd":"verify","username":...,"timeout_ms":...}.
+// Requests face verification via {"cmd":"verify","username":...,"timeout_ms":...},
+// adding "manual":true when the user asked for this scan with the retry button.
 // Returns true if a face matched, and returns immediately when cancelEvent is signaled
 // without hanging LogonUI.exe.
 bool VerifyFace(
     const std::wstring& username,
     DWORD timeoutMs,
     HANDLE cancelEvent,
-    VerifyResult& outResult);
+    VerifyResult& outResult,
+    bool manual = false);
 
 // Sends a best-effort {"cmd":"cancel"} request to turn off the IR LED immediately.
 bool SendCancel(DWORD timeoutMs = 500);

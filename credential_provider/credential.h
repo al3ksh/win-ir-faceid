@@ -113,7 +113,7 @@ public:
     // Helpers used by WinIRFaceIDProvider
     bool HasVerifiedCredential();
     void DetachProvider();
-    void StartScan();
+    void StartScan(bool manual = false);
     void CancelScanAndWait();
 
 private:
@@ -156,6 +156,8 @@ private:
 
     bool _selected = false;
     bool _scanning = false;
+    bool _manualScan = false;
+    bool _lockedOut = false;
     bool _hasVerifiedCred = false;
     std::wstring _statusText = L"IR Face ID";
 

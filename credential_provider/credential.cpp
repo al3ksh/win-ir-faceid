@@ -658,6 +658,9 @@ IFACEMETHODIMP WinIRFaceIDCredential::Advise(ICredentialProviderCredentialEvents
         {
             if (provider != nullptr && provider->ShouldDeferInitialUnlockScan())
             {
+                EnterCriticalSection(&_cs);
+                _lockedOut = false;
+                LeaveCriticalSection(&_cs);
                 SetHeroAnimState(HeroAnimState::Idle);
                 UpdateStatusText(kStatusReadyDeferred, true);
             }
@@ -748,6 +751,9 @@ IFACEMETHODIMP WinIRFaceIDCredential::SetSelected(BOOL* pbAutoLogon)
     {
         if (provider != nullptr && provider->ShouldDeferInitialUnlockScan())
         {
+            EnterCriticalSection(&_cs);
+            _lockedOut = false;
+            LeaveCriticalSection(&_cs);
             SetHeroAnimState(HeroAnimState::Idle);
             UpdateStatusText(kStatusReadyDeferred, true);
         }
@@ -789,7 +795,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetFieldState(
     }
 
     EnterCriticalSection(&_cs);
-    const bool scanning = _scanning;
+    const bool hideRetry = _scanning || _lockedOut;
     LeaveCriticalSection(&_cs);
 
     switch (dwFieldID)
@@ -815,8 +821,8 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetFieldState(
         return S_OK;
 
     case FID_RETRY_SUBMIT:
-        *pcpfs = scanning ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
-        *pcpfis = scanning ? CPFIS_DISABLED : CPFIS_FOCUSED;
+        *pcpfs = hideRetry ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+        *pcpfis = hideRetry ? CPFIS_DISABLED : CPFIS_FOCUSED;
         return S_OK;
 
     default:
@@ -997,6 +1003,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     std::wstring password;
     bool hasCred = false;
     bool isScanning = false;
+    bool lockedOut = false;
 
     EnterCriticalSection(&_cs);
     if (_hasVerifiedCred && !_verifiedPassword.empty() && !_verifiedUsername.empty())
@@ -1010,6 +1017,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     else
     {
         isScanning = _scanning;
+        lockedOut = _lockedOut;
     }
     LeaveCriticalSection(&_cs);
 
@@ -1017,9 +1025,9 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     {
         // Clicking the "Retry IR Scan" submit button triggers GetSerialization;
         // restart scanning if idle without dismissing the credential tile.
-        if (!isScanning)
+        if (!isScanning && !lockedOut)
         {
-            StartScan();
+            StartScan(true);
         }
         return S_OK;
     }
@@ -1141,7 +1149,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetUserSid(LPWSTR* sid)
     return SHStrDupW(_userSid.c_str(), sid);
 }
 
-void WinIRFaceIDCredential::StartScan()
+void WinIRFaceIDCredential::StartScan(bool manual)
 {
     HANDLE threadToClose = nullptr;
 
@@ -1162,6 +1170,12 @@ void WinIRFaceIDCredential::StartScan()
     WipeVerifiedCredentialsLocked();
     ResetEvent(_cancelEvent);
     _scanning = true;
+    _manualScan = manual;
+    if (!manual)
+    {
+        // Tile selected or lock screen shown again: ask the service anew.
+        _lockedOut = false;
+    }
     _statusText = kStatusScanning;
     AddRef(); // Balanced in ScanThreadProc before exit
     HANDLE hThread = CreateThread(nullptr, 0, ScanThreadProc, this, 0, nullptr);
@@ -1481,11 +1495,11 @@ void WinIRFaceIDCredential::RunAnimation()
 void WinIRFaceIDCredential::UpdateStatusText(const std::wstring& newText, bool updateButtonState)
 {
     ICredentialProviderCredentialEvents* pEvents = nullptr;
-    bool scanning = false;
+    bool hideRetry = false;
 
     EnterCriticalSection(&_cs);
     _statusText = newText;
-    scanning = _scanning;
+    hideRetry = _scanning || _lockedOut;
     if (_pCredEvents != nullptr)
     {
         pEvents = _pCredEvents;
@@ -1501,11 +1515,11 @@ void WinIRFaceIDCredential::UpdateStatusText(const std::wstring& newText, bool u
             pEvents->SetFieldState(
                 this,
                 FID_RETRY_SUBMIT,
-                scanning ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE);
+                hideRetry ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE);
             pEvents->SetFieldInteractiveState(
                 this,
                 FID_RETRY_SUBMIT,
-                scanning ? CPFIS_DISABLED : CPFIS_FOCUSED);
+                hideRetry ? CPFIS_DISABLED : CPFIS_FOCUSED);
         }
         pEvents->Release();
     }
@@ -1525,11 +1539,16 @@ DWORD WINAPI WinIRFaceIDCredential::ScanThreadProc(LPVOID param)
 void WinIRFaceIDCredential::RunScan()
 {
     pipe_client::VerifyResult result;
+    EnterCriticalSection(&_cs);
+    const bool manual = _manualScan;
+    LeaveCriticalSection(&_cs);
+
     const bool matched = pipe_client::VerifyFace(
         _userName,
         kDefaultVerifyTimeoutMs,
         _cancelEvent,
-        result);
+        result,
+        manual);
 
     if (result.status == pipe_client::VerifyStatus::Cancelled)
     {
@@ -1588,6 +1607,10 @@ void WinIRFaceIDCredential::RunScan()
 
     EnterCriticalSection(&_cs);
     _scanning = false;
+    if (lockedOut)
+    {
+        _lockedOut = true;
+    }
     LeaveCriticalSection(&_cs);
 
     SetHeroAnimState(HeroAnimState::Failed);

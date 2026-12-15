@@ -868,7 +868,8 @@ bool VerifyFace(
     const std::wstring& username,
     DWORD timeoutMs,
     HANDLE cancelEvent,
-    VerifyResult& outResult)
+    VerifyResult& outResult,
+    bool manual)
 {
     outResult.Clear();
     const DWORD effectiveTimeoutMs = (timeoutMs == 0) ? kDefaultVerifyTimeoutMs : timeoutMs;
@@ -901,7 +902,8 @@ bool VerifyFace(
     std::ostringstream reqStream;
     reqStream << "{\"cmd\":\"verify\",\"username\":\""
               << JsonEscape(WideToUtf8(username))
-              << "\",\"timeout_ms\":" << effectiveTimeoutMs << "}\n";
+              << "\",\"timeout_ms\":" << effectiveTimeoutMs
+              << (manual ? ",\"manual\":true}\n" : "}\n");
     std::string request = reqStream.str();
 
     const IoWaitOutcome writeOutcome = WriteAllOverlapped(hPipe, request, cancelEvent, ipcDeadline, winErr);
