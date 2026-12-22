@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import pywintypes
@@ -26,6 +26,7 @@ import win32pipe
 import win32security
 import ntsecuritycon
 
+from engine.hello import challenge_message
 from engine.store import (
     DEFAULT_MAX_FAILED_ATTEMPTS,
     ServiceConfig,
@@ -68,6 +69,10 @@ def _profile_from_remote(data: dict[str, Any] | None) -> UserProfile | None:
     if data.get("has_password"):
         # The real password never leaves the service; mark it as present.
         profile.password_blob = _REDACTED_BLOB
+    if data.get("has_hello"):
+        profile.hello_key = "registered"  # the service keeps the key itself
+    # Set as an attribute so this also works with a UserProfile without the field.
+    profile.password_rejected = bool(data.get("password_rejected"))
     return profile
 
 
@@ -88,6 +93,8 @@ class ServiceProfileClient:
         self.require_system_server = require_system_server
         self._lock = threading.Lock()
         self._cache: tuple[float, UserProfile | None] | None = None
+        # One-time permission to add a face: (token, monotonic expiry).
+        self._enroll_grant: tuple[str, float] | None = None
         try:
             self._owner = win32api.GetUserName()
         except Exception:
@@ -191,6 +198,38 @@ class ServiceProfileClient:
             return None
         return self._own_profile()
 
+    def _keep_grant(self, resp: dict[str, Any]) -> None:
+        token = resp.get("enroll_grant")
+        if isinstance(token, str) and token:
+            ttl = float(resp.get("enroll_grant_ttl_s", 0.0))
+            self._enroll_grant = (token, time.monotonic() + ttl)
+
+    def register_hello(self, username: str, create_key: Callable[[], str]) -> None:
+        """Let Windows Hello confirm future enrollments; needs a confirmed password.
+
+        ``create_key`` shows the Hello prompt, so no lock is held while it runs.
+        """
+        self._check_owner(username)
+        grant = self._enroll_grant
+        if grant is None:
+            raise ServiceRequestError("auth_required")
+        public_key = create_key()
+        with self._lock:
+            self._cache = None
+            self._request({"cmd": "hello_register", "public_key": public_key, "grant": grant[0]})
+
+    def confirm_with_hello(self, username: str, sign: Callable[[bytes], str]) -> None:
+        """Get permission to add a face from a Windows Hello prompt instead of the password."""
+        self._check_owner(username)
+        resp = self._request({"cmd": "hello_challenge"})
+        signature = sign(challenge_message(str(resp.get("sid", "")), str(resp.get("challenge", ""))))
+        self._keep_grant(self._request({"cmd": "hello_confirm", "signature": signature}))
+
+    def can_enroll(self, min_remaining_s: float = 0.0) -> bool:
+        """True if the Windows password was confirmed recently enough to add a face."""
+        grant = self._enroll_grant
+        return grant is not None and grant[1] - time.monotonic() > min_remaining_s
+
     def upsert_embeddings(
         self,
         username: str,
@@ -206,7 +245,17 @@ class ServiceProfileClient:
         ]
         with self._lock:
             self._cache = None
-            resp = self._request({"cmd": "profile_enroll", "embeddings": rows, "append": bool(append)})
+            grant = self._enroll_grant
+            payload = {"cmd": "profile_enroll", "embeddings": rows, "append": bool(append)}
+            if grant is not None:
+                payload["grant"] = grant[0]
+            try:
+                resp = self._request(payload)
+            except ServiceRequestError as exc:
+                if exc.reason == "auth_required":
+                    self._enroll_grant = None
+                raise
+            self._enroll_grant = None
             profile = _profile_from_remote(resp.get("profile"))
             self._set_cache(profile)
         if profile is None:
@@ -224,6 +273,7 @@ class ServiceProfileClient:
         with self._lock:
             self._cache = None
             resp = self._request({"cmd": "profile_set_password", "password": password, "domain": domain})
+            self._keep_grant(resp)
             profile = _profile_from_remote(resp.get("profile"))
             self._set_cache(profile)
         if profile is None:
@@ -267,6 +317,17 @@ class ServiceProfileClient:
 
     # ---- config ---------------------------------------------------------------------
 
+    def lockout_status(self) -> dict:
+        """Face ID lockout state of the calling user (older services answer bad_request)."""
+        return self._request({"cmd": "lockout_status"})
+
+    def view_failed_scans(self) -> list[dict[str, Any]]:
+        """The calling user's failed scans, newest first; also marks them as seen."""
+        return list(self._request({"cmd": "failed_scans_view"}).get("failed_scans") or [])
+
+    def clear_failed_scans(self) -> None:
+        self._request({"cmd": "failed_scans_clear"})
+
     def load_config(self) -> ServiceConfig:
         cfg = self._request({"cmd": "config_get"}).get("config") or {}
         return ServiceConfig(
@@ -276,6 +337,7 @@ class ServiceProfileClient:
             max_failed_attempts=clamp_max_failed_attempts(
                 cfg.get("max_failed_attempts", DEFAULT_MAX_FAILED_ATTEMPTS)
             ),
+            save_failed_photos=cfg.get("save_failed_photos") is True,
         )
 
     def save_config(self, cfg: ServiceConfig) -> ServiceConfig:
@@ -286,6 +348,7 @@ class ServiceProfileClient:
                 "require_motion": bool(cfg.require_motion),
                 "require_open_eyes": bool(cfg.require_open_eyes),
                 "max_failed_attempts": clamp_max_failed_attempts(cfg.max_failed_attempts),
+                "save_failed_photos": bool(cfg.save_failed_photos),
             }
         )
         out = resp.get("config") or {}
@@ -296,4 +359,5 @@ class ServiceProfileClient:
             max_failed_attempts=clamp_max_failed_attempts(
                 out.get("max_failed_attempts", cfg.max_failed_attempts)
             ),
+            save_failed_photos=out.get("save_failed_photos") is True,
         )

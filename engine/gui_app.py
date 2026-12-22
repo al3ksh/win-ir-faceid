@@ -28,6 +28,7 @@ import numpy as np
 
 from engine import REPO_URL, RELEASES_API_URL, __version__
 
+from engine.hello import HelloError, WindowsHello
 from engine.liveness import (
     EyeOpenResult,
     LivenessResult,
@@ -80,6 +81,16 @@ def _default_profile_store() -> Any:
     return ServiceProfileClient()
 
 
+# How long an update without a result yet counts as still running.
+_UPDATE_PENDING_SECONDS = 5 * 60
+_UPDATE_FAILED_MESSAGE = "The update did not finish."
+
+
+def _default_update_marker_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(base) / "WinIRFaceID" / "update_pending.json"
+
+
 _SERVICE_ERROR_MESSAGES = {
     "forbidden": "This profile belongs to a different Windows account.",
     "too_many_samples": "Maximum number of face samples reached. Remove and re-enroll to start fresh.",
@@ -88,6 +99,14 @@ _SERVICE_ERROR_MESSAGES = {
     "account_locked": "This Windows account is locked out. Unlock it before saving the password.",
     "password_expired": "This password has expired. Change it in Windows first, then save the new one.",
     "account_disabled": "This Windows account is disabled.",
+    "wrong_account": "This password belongs to a different Windows account.",
+    "hello_not_set": "Windows Hello is not set up for adding faces yet. Use your password.",
+    "hello_key_missing": "Windows Hello was reset on this PC. Use your password this time.",
+    "hello_cancelled": "Windows Hello was cancelled. You can use your password instead.",
+    "hello_locked": "Windows Hello is locked after too many attempts. Use your password.",
+    "hello_failed": "Windows Hello could not confirm it's you. Use your password.",
+    "hello_unavailable": "Windows Hello is not available. Use your password.",
+    "auth_required": "Confirm your Windows password, then scan your face again.",
     "not_found": "That look no longer exists. Refresh and try again.",
     "last_look": "This is your only look. Use Remove to delete the whole profile instead.",
 }
@@ -96,13 +115,15 @@ _SERVICE_ERROR_MESSAGES = {
 def _store_error_message(exc: BaseException) -> str:
     if isinstance(exc, ServiceUnavailableError):
         return "WinIRFaceID service is not running. Start it (or reinstall) to manage profiles."
-    if isinstance(exc, ServiceRequestError):
+    if isinstance(exc, (ServiceRequestError, HelloError)):
         return _SERVICE_ERROR_MESSAGES.get(exc.reason, f"Service error: {exc.reason}")
     if isinstance(exc, PermissionError):
         return str(exc) or "Access denied."
     return str(exc) or exc.__class__.__name__
 
 SERVICE_NAME = "WinIRFaceIDService"
+# The password confirmation must stay valid at least this long when a scan starts.
+_ENROLL_AUTH_MARGIN_S = 120.0
 
 # One sample per step; ``pose`` drives the direction arrow in the UI.
 _POSE_STEPS = (
@@ -905,15 +926,20 @@ class WinIRFaceIDController:
         app_root: Path | str | None = None,
         disk_encryption_provider: Callable[[], dict[str, Any]] | None = None,
         settings_opener: Callable[[str], Any] | None = None,
+        update_marker_path: Path | str | None = None,
         auto_start_server: bool = True,
     ) -> None:
         self._store = store if store is not None else _default_profile_store()
+        self._hello = WindowsHello()
         self._config_path = Path(config_path) if config_path is not None else None
         # When talking to the service, settings are applied live by the service itself.
         self._service_config = config_path is None and hasattr(self._store, "load_config")
         self._models_dir = Path(models_dir) if models_dir is not None else None
         self._ui_dir = Path(ui_dir) if ui_dir is not None else (Path(__file__).resolve().parent / "ui")
         self._app_root = Path(app_root) if app_root is not None else Path(__file__).resolve().parent.parent
+        self._update_marker_path = (
+            Path(update_marker_path) if update_marker_path is not None else _default_update_marker_path()
+        )
         self._camera_discoverer = camera_discoverer
         self._worker_factory = worker_factory
         self._recognizer_factory = recognizer_factory
@@ -1140,6 +1166,7 @@ class WinIRFaceIDController:
                     "domain": p.domain,
                     "sample_count": len(p.embeddings),
                     "has_password": p.has_password,
+                    "password_rejected": bool(getattr(p, "password_rejected", False)),
                     "created_at": p.created_at,
                     "updated_at": p.updated_at,
                     "looks": [
@@ -1802,7 +1829,110 @@ class WinIRFaceIDController:
                 "require_open_eyes": bool(self._config.require_open_eyes),
                 "max_failed_attempts": int(self._config.max_failed_attempts),
                 "max_failed_attempts_limit": MAX_FAILED_ATTEMPTS_LIMIT,
+                "save_failed_photos": bool(self._config.save_failed_photos),
             }
+
+    def _lockout_snapshot(self) -> dict[str, Any] | None:
+        """Best-effort Face ID lockout state; None if the store or service cannot tell."""
+        query = getattr(self._store, "lockout_status", None)
+        if not callable(query):
+            return None
+        try:
+            res = query()
+            scans = res.get("failed_scans")
+            return {
+                "failed_scans": dict(scans) if isinstance(scans, dict) else None,
+                "locked": bool(res["locked"]),
+                "failed_attempts": int(res["failed_attempts"]),
+                "max_failed_attempts": int(res["max_failed_attempts"]),
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Lockout status unavailable: %s", exc)
+            return None
+
+    def view_failed_scans(self) -> dict[str, Any]:
+        """Return the user's failed scans with their photos and mark them as seen."""
+        try:
+            return {"ok": True, "failed_scans": self._store.view_failed_scans()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": _store_error_message(exc)}
+
+    def clear_failed_scans(self) -> dict[str, Any]:
+        try:
+            self._store.clear_failed_scans()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": _store_error_message(exc)}
+        return {"ok": True}
+
+    def _write_update_marker(self, target_version: str, started_at: float) -> None:
+        """Remember an update hand-off so the next start can tell whether it worked."""
+        try:
+            self._update_marker_path.parent.mkdir(parents=True, exist_ok=True)
+            self._update_marker_path.write_text(
+                json.dumps({"target_version": target_version, "started_at": started_at}),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("Could not write update marker: %s", exc)
+
+    def _delete_update_marker(self) -> bool:
+        try:
+            self._update_marker_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not delete update marker: %s", exc)
+            return False
+        return True
+
+    def _read_update_result(self, started_at: float) -> dict[str, Any] | None:
+        """Return the updater's result file if it belongs to the hand-off at *started_at*."""
+        try:
+            data = json.loads((self._app_root / "update_result.json").read_text(encoding="utf-8-sig"))
+            if not isinstance(data.get("ok"), bool):
+                return None
+            # finished_at has whole-second precision, hence the slack.
+            if float(data["finished_at"]) < started_at - 2:
+                return None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return data
+
+    def _check_update_failure(self) -> dict[str, str] | None:
+        """Describe a handed-off update that did not reach its target version."""
+        try:
+            text = self._update_marker_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            text = ""
+        except OSError:
+            return None
+        try:
+            marker = json.loads(text)
+            version = str(marker["target_version"])
+            started_at = float(marker["started_at"])
+        except (ValueError, TypeError, KeyError):
+            version, started_at = "", 0.0
+        if parse_semver(version) is None or not is_newer_version(version, __version__):
+            self._delete_update_marker()
+            return None
+
+        result = self._read_update_result(started_at)
+        if result is None and 0 <= time.time() - started_at < _UPDATE_PENDING_SECONDS:
+            return None
+        message = _UPDATE_FAILED_MESSAGE
+        if result is not None and not result["ok"]:
+            error = " ".join(str(result.get("error") or "").split())
+            if len(error) > 200:
+                error = error[:197] + "..."
+            if error:
+                message = error if error.endswith(".") else f"{error}."
+            if result.get("rolled_back") is True:
+                message += " The previous version was restored."
+        return {"version": version.strip().lstrip("vV"), "message": message}
+
+    def dismiss_update_failure(self) -> dict[str, Any]:
+        """Forget the failed update so its notice is not shown again."""
+        return {"ok": self._delete_update_marker()}
 
     def get_bootstrap(self) -> dict[str, Any]:
         """Return initial UI bootstrap state without ever exposing plaintext passwords."""
@@ -1847,6 +1977,9 @@ class WinIRFaceIDController:
             "has_ir_camera": has_ir_camera,
             "feed_mode": feed_mode,
             "disk_encryption": disk_encryption,
+            # Skipped while the service is unreachable so it cannot add another pipe wait.
+            "lockout": self._lockout_snapshot() if config_loaded else None,
+            "update_failure": self._check_update_failure(),
         }
 
     def get_state(self) -> dict[str, Any]:
@@ -1924,6 +2057,18 @@ class WinIRFaceIDController:
         cam_err = self._require_ir_camera("enrollment")
         if cam_err:
             return self._set_standby_error(cam_err)
+
+        # Checked last, so nobody types a password only to learn that there is no camera.
+        # The service enforces it too; the local developer store has no such check.
+        can_enroll = getattr(self._store, "can_enroll", None)
+        if callable(can_enroll) and not can_enroll(_ENROLL_AUTH_MARGIN_S):
+            return {
+                "ok": False,
+                "auth_required": True,
+                "hello": self._hello_state(clean),
+                "error": "Confirm your Windows password to add a face.",
+                "state": self.get_state(),
+            }
 
         self._stop_camera_and_loop()
         ok, err = self._start_camera_worker()
@@ -2106,10 +2251,11 @@ class WinIRFaceIDController:
         require_motion: bool,
         require_open_eyes: bool,
         max_failed_attempts: int | None = None,
+        save_failed_photos: bool | None = None,
     ) -> dict[str, Any]:
         """Persist updated ServiceConfig to data/service_config.json.
 
-        ``max_failed_attempts`` of ``None`` keeps the current Face ID lockout limit.
+        ``max_failed_attempts`` and ``save_failed_photos`` of ``None`` keep their current value.
         A failed save returns the settings still in force so the UI can show them again.
         """
         with self._lock:
@@ -2135,6 +2281,9 @@ class WinIRFaceIDController:
             require_motion=bool(require_motion),
             require_open_eyes=bool(require_open_eyes),
             max_failed_attempts=clean_limit,
+            save_failed_photos=(
+                self._config.save_failed_photos if save_failed_photos is None else bool(save_failed_photos)
+            ),
         )
         if self._service_config:
             try:
@@ -2162,10 +2311,48 @@ class WinIRFaceIDController:
                 "require_motion": cfg.require_motion,
                 "require_open_eyes": cfg.require_open_eyes,
                 "max_failed_attempts": cfg.max_failed_attempts,
+                "save_failed_photos": cfg.save_failed_photos,
             },
             "config_dirty": dirty,
             "service_status": svc_status,
         }
+
+    def _hello_state(self, username: str) -> str:
+        """``ready`` (can confirm now), ``available`` (can be turned on) or ``none``."""
+        if not callable(getattr(self._store, "confirm_with_hello", None)):
+            return "none"
+        if not self._hello.is_available():
+            return "none"
+        try:
+            profile = self._store.get_user(username)
+        except Exception:  # noqa: BLE001
+            return "none"
+        return "ready" if getattr(profile, "hello_key", "") else "available"
+
+    def confirm_with_hello(self, username: str) -> dict[str, Any]:
+        """Confirm the user with a Windows Hello prompt before a face is added."""
+        return self._hello_action(
+            lambda: self._store.confirm_with_hello(str(username or "").strip(), self._hello.sign)
+        )
+
+    def enable_hello(self, username: str) -> dict[str, Any]:
+        """After a confirmed password: let Windows Hello confirm future enrollments."""
+        return self._hello_action(
+            lambda: self._store.register_hello(str(username or "").strip(), self._hello.create_key)
+        )
+
+    @staticmethod
+    def _hello_action(action: Callable[[], None]) -> dict[str, Any]:
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Windows Hello: %s", exc)
+            return {
+                "ok": False,
+                "reason": str(getattr(exc, "reason", "")),
+                "error": _store_error_message(exc),
+            }
+        return {"ok": True, "error": None}
 
     def save_password(self, username: str, domain: str, password: str) -> dict[str, Any]:
         """Store DPAPI-encrypted logon credentials and return sanitized profile summaries."""
@@ -2456,6 +2643,7 @@ class WinIRFaceIDController:
                     self._update_state["stage"] = "launching"
 
                 self._stop_camera_and_loop()
+                started_at = time.time()
                 launch_res = self._update_launcher(
                     pkg_zip_path,
                     pkg_sha256,
@@ -2465,6 +2653,8 @@ class WinIRFaceIDController:
                 )
                 if not launch_res.get("ok"):
                     raise RuntimeError(launch_res.get("error") or "Failed to launch updater.")
+                # Written only now, so a cancelled UAC prompt leaves no marker.
+                self._write_update_marker(str(rel.get("latest_version") or ""), started_at)
 
                 with self._lock:
                     self._update_state["active"] = False
@@ -2561,10 +2751,23 @@ class _JsApiBridge:
         require_motion: bool,
         require_open_eyes: bool,
         max_failed_attempts: int | None = None,
+        save_failed_photos: bool | None = None,
     ) -> dict[str, Any]:
         return self._ctrl.update_config(
-            threshold, require_motion, require_open_eyes, max_failed_attempts
+            threshold, require_motion, require_open_eyes, max_failed_attempts, save_failed_photos
         )
+
+    def view_failed_scans(self) -> dict[str, Any]:
+        return self._ctrl.view_failed_scans()
+
+    def clear_failed_scans(self) -> dict[str, Any]:
+        return self._ctrl.clear_failed_scans()
+
+    def confirm_with_hello(self, username: str) -> dict[str, Any]:
+        return self._ctrl.confirm_with_hello(username)
+
+    def enable_hello(self, username: str) -> dict[str, Any]:
+        return self._ctrl.enable_hello(username)
 
     def save_password(self, username: str, domain: str, password: str) -> dict[str, Any]:
         return self._ctrl.save_password(username, domain, password)
@@ -2598,6 +2801,9 @@ class _JsApiBridge:
 
     def install_update(self) -> dict[str, Any]:
         return self._ctrl.install_update()
+
+    def dismiss_update_failure(self) -> dict[str, Any]:
+        return self._ctrl.dismiss_update_failure()
 
     def shutdown(self) -> None:
         self._ctrl.shutdown()

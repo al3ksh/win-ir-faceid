@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import secrets
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +25,14 @@ import win32security
 import winerror
 
 from engine import __version__
+from engine.attempts import (
+    KIND_CANCELLED,
+    KIND_NO_FACE,
+    KIND_NOT_RECOGNIZED,
+    AttemptLog,
+    encode_photo,
+)
+from engine.hello import challenge_message, parse_public_key, verify_signature
 from engine.lockout import LOCKED_OUT_REASON, BiometricLockout
 from engine.liveness import TemporalLivenessTracker, check_eyes_open_ir, check_ir_liveness
 from engine.recognizer import DEFAULT_MATCH_THRESHOLD, FaceRecognizer, enhance_ir_bgr
@@ -41,12 +51,22 @@ logger = logging.getLogger(__name__)
 PIPE_NAME = r"\\.\pipe\WinIRFaceID"
 MAX_MESSAGE_BYTES = 65536
 MAX_REQUEST_BYTES = 1024 * 1024
+# Longest a client may take to send its request or to read the reply (scans are not limited by it).
+CLIENT_IO_TIMEOUT_S = 5.0
 DEFAULT_TIMEOUT_MS = 8000
 DEFAULT_THRESHOLD = DEFAULT_MATCH_THRESHOLD
 DEFAULT_REQUIRED_CONSECUTIVE = 2
 MAX_EMBEDDINGS_PER_USER = 32
 MAX_EMBEDDING_DIM = 2048
 MAX_PASSWORD_CHARS = 256
+MAX_SCAN_ID_CHARS = 64
+# How long after a password check a face may be added.
+ENROLL_GRANT_TTL_S = 300.0
+# Time to answer the Windows Hello prompt.
+HELLO_CHALLENGE_TTL_S = 120.0
+PASSWORD_REJECTED_REASON = "password_rejected"
+# Extra time a camera gets to shut down after a scan before it is considered hung.
+CAMERA_RELEASE_GRACE_S = 15.0
 
 FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
 PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
@@ -126,6 +146,7 @@ class IRFaceVerifier:
         min_eye_open_score: float = 0.28,
         camera_discoverer: Callable[[], list[Any]] | None = None,
         worker_factory: Callable[..., Any] | None = None,
+        on_camera_hang: Callable[[], None] | None = None,
     ) -> None:
         self.store = store
         self._recognizer = recognizer
@@ -138,7 +159,14 @@ class IRFaceVerifier:
         self.min_eye_open_score = float(min_eye_open_score)
         self._camera_discoverer = camera_discoverer
         self._worker_factory = worker_factory
+        self._on_camera_hang = on_camera_hang
         self._recognizer_lock = threading.Lock()
+        self._face_frame: tuple[float, np.ndarray] | None = None
+
+    def take_face_frame(self) -> np.ndarray | None:
+        """Hand over the clearest frame with a face from the last scan, and forget it."""
+        best, self._face_frame = self._face_frame, None
+        return best[1] if best is not None else None
 
     def _get_recognizer(self) -> FaceRecognizer:
         with self._recognizer_lock:
@@ -167,12 +195,29 @@ class IRFaceVerifier:
             return
         logger.info("Face models warmed up in %.1f s.", time.monotonic() - started)
 
+    def _camera_hung(self, detail: str) -> None:
+        logger.error("Camera is not responding (%s).", detail)
+        if self._on_camera_hang is not None:
+            self._on_camera_hang()
+
+    def _watch_camera_release(self, worker: Any) -> None:
+        """A camera that is still held long after its scan blocks every later scan."""
+        wait_stopped = getattr(worker, "wait_stopped", None)
+        if wait_stopped is None or wait_stopped(0):
+            return
+
+        def _wait() -> None:
+            if not wait_stopped(CAMERA_RELEASE_GRACE_S):
+                self._camera_hung("not released after a scan")
+
+        threading.Thread(target=_wait, name="WinIRFaceID-CameraRelease", daemon=True).start()
+
     def _get_candidates(self, username: str) -> list[UserProfile]:
         clean = username.strip()
         if clean:
             user = self.store.get_user(clean)
             return [user] if (user is not None and user.embeddings) else []
-        return [u for u in self.store.list_users() if u.embeddings]
+        return [u for u in self.store.list_users() if u.embeddings and not u.password_rejected]
 
     def _create_worker(self) -> tuple[Any, bool]:
         if self._camera_discoverer is not None:
@@ -212,14 +257,20 @@ class IRFaceVerifier:
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Run active IR verification and return a protocol response dictionary."""
+        self._face_frame = None
         candidates = self._get_candidates(username)
         if not candidates:
             logger.info("Face scan requested for '%s', who has no enrolled face.", username)
             return {"status": "failed", "reason": "no_enrolled_faces"}
 
+        from engine.ir_camera import CameraHungError
+
         try:
             recognizer = self._get_recognizer()
             worker, is_ir = self._create_worker()
+        except CameraHungError as exc:
+            self._camera_hung(str(exc))
+            return {"status": "failed", "reason": "camera_error"}
         except Exception as exc:
             logger.error("Failed to initialize recognizer or camera: %s", exc)
             return {"status": "failed", "reason": "camera_error"}
@@ -293,6 +344,8 @@ class IRFaceVerifier:
                     continue
 
                 face_detected = True
+                if self._face_frame is None or det.score > self._face_frame[0]:
+                    self._face_frame = (det.score, pair.bright_bgr)
                 liveness = check_ir_liveness(
                     pair,
                     det.bbox,
@@ -376,6 +429,7 @@ class IRFaceVerifier:
                 worker.stop()
             except Exception as stop_exc:
                 logger.warning("Error stopping camera worker: %s", stop_exc)
+            self._watch_camera_release(worker)
 
 
 @dataclass(frozen=True)
@@ -475,6 +529,8 @@ def _public_profile(profile: UserProfile | None) -> dict[str, Any] | None:
         "domain": profile.domain,
         "embeddings": profile.embeddings,
         "has_password": profile.has_password,
+        "password_rejected": profile.password_rejected,
+        "has_hello": bool(profile.hello_key),
         "created_at": profile.created_at,
         "updated_at": profile.updated_at,
         "looks": [dict(look) for look in profile.looks],
@@ -511,7 +567,58 @@ def _config_to_dict(cfg: ServiceConfig) -> dict[str, Any]:
         "require_motion": bool(cfg.require_motion),
         "require_open_eyes": bool(cfg.require_open_eyes),
         "max_failed_attempts": int(cfg.max_failed_attempts),
+        "save_failed_photos": bool(cfg.save_failed_photos),
     }
+
+
+class EnrollGrants:
+    """One-time permissions to add a face, issued after a Windows password or Hello check.
+
+    Without this, anyone at an unlocked session could add their own face and keep access
+    to the account.
+    """
+
+    def __init__(self, ttl_s: float = ENROLL_GRANT_TTL_S) -> None:
+        self.ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._grants: dict[str, tuple[str, float]] = {}
+        self._challenges: dict[str, tuple[str, float]] = {}
+
+    def issue(self, sid: str) -> str:
+        """Create a grant for *sid*, replacing any earlier one."""
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._grants[sid] = (token, time.monotonic() + self.ttl_s)
+        return token
+
+    def is_valid(self, sid: str, token: Any) -> bool:
+        if not sid or not isinstance(token, str):
+            return False
+        with self._lock:
+            grant = self._grants.get(sid)
+        if grant is None or time.monotonic() >= grant[1]:
+            return False
+        return secrets.compare_digest(grant[0].encode(), token.encode("utf-8", "replace"))
+
+    def revoke(self, sid: str) -> None:
+        with self._lock:
+            self._grants.pop(sid, None)
+
+    def new_challenge(self, sid: str) -> str:
+        """Start a Windows Hello confirmation for *sid*, replacing any earlier one."""
+        challenge = secrets.token_urlsafe(32)
+        with self._lock:
+            self._challenges[sid] = (challenge, time.monotonic() + HELLO_CHALLENGE_TTL_S)
+        return challenge
+
+    def take_challenge(self, sid: str) -> str | None:
+        """Hand over the open challenge once; every answer uses it up."""
+        with self._lock:
+            entry = self._challenges.pop(sid, None)
+        return entry[0] if entry is not None and time.monotonic() < entry[1] else None
+
+    def reply_fields(self, sid: str) -> dict[str, Any]:
+        return {"enroll_grant": self.issue(sid), "enroll_grant_ttl_s": self.ttl_s}
 
 
 _MANAGEMENT_COMMANDS = frozenset(
@@ -519,11 +626,17 @@ _MANAGEMENT_COMMANDS = frozenset(
         "profile_get",
         "profile_enroll",
         "profile_set_password",
+        "hello_register",
+        "hello_challenge",
+        "hello_confirm",
         "profile_delete",
         "profile_delete_look",
         "profile_rename_look",
         "config_get",
         "config_set",
+        "lockout_status",
+        "failed_scans_view",
+        "failed_scans_clear",
     }
 )
 
@@ -536,6 +649,9 @@ def _handle_management(
     client: ClientIdentity,
     config_path: Path | str | None,
     store_lock: threading.Lock,
+    lockout: BiometricLockout | None = None,
+    attempts: AttemptLog | None = None,
+    grants: EnrollGrants | None = None,
 ) -> dict[str, Any]:
     """Self-service commands. Every profile operation is bound to the caller's own account."""
     if cmd == "config_get":
@@ -552,7 +668,7 @@ def _handle_management(
                 if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                     return _fail("bad_request")
                 cfg.threshold = clamp_service_threshold(float(raw))
-            for key in ("require_motion", "require_open_eyes"):
+            for key in ("require_motion", "require_open_eyes", "save_failed_photos"):
                 if key in msg:
                     if not isinstance(msg[key], bool):
                         return _fail("bad_request")
@@ -573,6 +689,28 @@ def _handle_management(
     if not username or client.is_system:
         return _fail("forbidden")
 
+    if cmd == "lockout_status":
+        limit = load_service_config(config_path).max_failed_attempts
+        state = lockout.status(username) if lockout is not None and limit > 0 else {}
+        return {
+            "status": "ok",
+            "locked": bool(state.get("locked", False)),
+            "failed_attempts": int(state.get("failed_attempts", 0)),
+            "max_failed_attempts": int(limit),
+            "failed_scans": attempts.summary(username, client.sid) if attempts is not None else None,
+        }
+
+    if cmd == "failed_scans_view":
+        return {
+            "status": "ok",
+            "failed_scans": attempts.view(username, client.sid) if attempts is not None else [],
+        }
+
+    if cmd == "failed_scans_clear":
+        if attempts is not None:
+            attempts.clear(username, client.sid)
+        return {"status": "ok"}
+
     with store_lock:
         existing = store.get_user(username)
         if existing is not None and existing.sid and existing.sid != client.sid:
@@ -582,6 +720,8 @@ def _handle_management(
             return {"status": "ok", "username": username, "profile": _public_profile(existing)}
 
         if cmd == "profile_enroll":
+            if grants is None or not grants.is_valid(client.sid, msg.get("grant")):
+                return _fail("auth_required")
             embeddings = _validate_embeddings(msg.get("embeddings"))
             if embeddings is None:
                 return _fail("bad_request")
@@ -595,6 +735,8 @@ def _handle_management(
                 if len(existing.embeddings[0]) != len(embeddings[0]):
                     return _fail("bad_request")
             profile = store.upsert_embeddings(username, embeddings, append=append, sid=client.sid)
+            grants.revoke(client.sid)
+            logger.info("Face samples saved for %s (append=%s)", username, append)
             return {"status": "ok", "username": username, "profile": _public_profile(profile)}
 
         if cmd == "profile_set_password":
@@ -604,11 +746,41 @@ def _handle_management(
                 return _fail("bad_request")
             if not isinstance(domain, str) or len(domain) > 256:
                 return _fail("bad_request")
-            rejected = _validate_logon_password(username, domain or ".", password)
-            if rejected:
+            rejected = _validate_logon_password(username, domain or ".", password, client.sid)
+            if rejected and rejected != PASSWORD_UNVERIFIED:
                 return _fail(rejected)
+            # "Could not check" is not proof of identity: then only the password that is
+            # already stored (or the very first one) allows adding a face.
+            may_enroll = not rejected or _matches_stored_password(existing, password)
             profile = store.set_credentials(username, password, domain=domain or ".", sid=client.sid)
+            response = {"status": "ok", "username": username, "profile": _public_profile(profile)}
+            if may_enroll and grants is not None and client.sid:
+                response.update(grants.reply_fields(client.sid))
+            return response
+
+        if cmd == "hello_register":
+            # Trusting a new key is as strong as adding a face, so it needs the same proof.
+            if grants is None or not grants.is_valid(client.sid, msg.get("grant")):
+                return _fail("auth_required")
+            if existing is None or parse_public_key(msg.get("public_key")) is None:
+                return _fail("bad_request")
+            profile = store.set_hello_key(username, msg["public_key"])
+            logger.info("Windows Hello confirmation turned on for %s", username)
             return {"status": "ok", "username": username, "profile": _public_profile(profile)}
+
+        if cmd == "hello_challenge":
+            if grants is None or not client.sid or existing is None or not existing.hello_key:
+                return _fail("hello_not_set")
+            return {"status": "ok", "challenge": grants.new_challenge(client.sid), "sid": client.sid}
+
+        if cmd == "hello_confirm":
+            challenge = grants.take_challenge(client.sid) if grants is not None else None
+            if challenge is None or existing is None or not verify_signature(
+                existing.hello_key, challenge_message(client.sid, challenge), msg.get("signature")
+            ):
+                logger.warning("Windows Hello confirmation refused for %s", username)
+                return _fail("hello_failed")
+            return {"status": "ok", **grants.reply_fields(client.sid)}
 
         if cmd == "profile_delete_look":
             look_id = msg.get("look_id")
@@ -649,6 +821,8 @@ def _handle_management(
 
         if cmd == "profile_delete":
             removed = store.delete_user(username)
+            if attempts is not None:
+                attempts.clear(username, client.sid)
             return {"status": "ok", "username": username, "deleted": bool(removed)}
 
     return _fail("bad_request")
@@ -664,32 +838,55 @@ _LOGON_REJECT_REASONS = {
     winerror.ERROR_PASSWORD_MUST_CHANGE: "password_expired",
     winerror.ERROR_ACCOUNT_DISABLED: "account_disabled",
 }
+PASSWORD_UNVERIFIED = "unverified"
 
 
-def _validate_logon_password(username: str, domain: str, password: str) -> str | None:
+def _validate_logon_password(
+    username: str, domain: str, password: str, sid: str = ""
+) -> str | None:
     """Check *password* with LogonUserW before storing it.
 
-    Returns ``None`` if the credentials are valid (or cannot be checked), otherwise a
-    failure reason. A wrong password stored here would only surface at the lock screen.
+    Returns ``None`` only if Windows accepted the credentials (for the account *sid*, when
+    given), ``PASSWORD_UNVERIFIED`` if they could not be checked, otherwise a failure
+    reason. A wrong password stored here would only surface at the lock screen.
     """
+    token = None
+    # Some PCs deny network logons by policy; an interactive logon can still be checked there.
+    for logon_type in (win32con.LOGON32_LOGON_NETWORK, win32con.LOGON32_LOGON_INTERACTIVE):
+        try:
+            token = win32security.LogonUser(
+                username, domain or ".", password, logon_type, win32con.LOGON32_PROVIDER_DEFAULT
+            )
+            break
+        except pywintypes.error as exc:
+            reason = _LOGON_REJECT_REASONS.get(exc.winerror)
+            if reason is not None:
+                return reason
+            logger.warning("Could not verify password for %s (error %s)", username, exc.winerror)
+            if exc.winerror != winerror.ERROR_LOGON_TYPE_NOT_GRANTED:
+                break
+    if token is None:
+        return PASSWORD_UNVERIFIED
     try:
-        token = win32security.LogonUser(
-            username,
-            domain or ".",
-            password,
-            win32con.LOGON32_LOGON_NETWORK,
-            win32con.LOGON32_PROVIDER_DEFAULT,
-        )
-    except pywintypes.error as exc:
-        reason = _LOGON_REJECT_REASONS.get(exc.winerror)
-        if reason is None:
-            logger.warning("Could not verify password for %s (error %s); storing anyway", username, exc.winerror)
-        return reason
-    try:
+        if sid:
+            owner = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+            if win32security.ConvertSidToStringSid(owner) != sid:
+                return "wrong_account"
+    finally:
         token.Close()
-    except Exception:
-        pass
     return None
+
+
+def _matches_stored_password(profile: UserProfile | None, password: str) -> bool:
+    """True if *password* is the stored one, or if none is stored yet."""
+    if profile is None or not profile.has_password:
+        return True
+    try:
+        stored = profile.resolve_password()
+    except Exception as exc:
+        logger.warning("Could not read the stored password: %s", exc)
+        return False
+    return secrets.compare_digest(stored.encode("utf-8"), password.encode("utf-8"))
 
 
 _DEFAULT_STORE_LOCK = threading.Lock()
@@ -701,17 +898,23 @@ def _apply_lockout(
     max_attempts: int,
     username: str,
     manual: bool,
+    on_failure: Callable[[str], None] | None = None,
 ) -> Any:
-    """Update the failed-scan counter from a verify result and strip internal fields."""
+    """Update the failed-scan counter from a verify result and strip internal fields.
+
+    ``on_failure`` is called with the kind of every failed scan that counts as an attempt,
+    even while the lockout is turned off.
+    """
     if not isinstance(result, dict):
         return result
     face_detected = bool(result.pop("face_detected", False))
     frames_seen = bool(result.pop("frames_seen", False))
-    if lockout is None or max_attempts <= 0:
-        return result
+    lockout_on = lockout is not None and max_attempts > 0
     status = result.get("status")
     reason = result.get("reason")
     if status == "matched":
+        if not lockout_on:
+            return result
         matched = str(result.get("username", ""))
         # A request without a username can match an account that is locked.
         if lockout.is_locked(matched):
@@ -728,8 +931,10 @@ def _apply_lockout(
 
     if face_detected:
         case = "face seen"
+        kind = KIND_CANCELLED if reason == "cancelled" else KIND_NOT_RECOGNIZED
     elif reason == "timeout" and manual and frames_seen:
         case = "manual retry, no face seen"
+        kind = KIND_NO_FACE
     else:
         if not frames_seen:
             why = "no camera frames"
@@ -740,6 +945,10 @@ def _apply_lockout(
         logger.info("Face scan failed (%s, %s); not counted toward lockout.", reason, why)
         return result
 
+    if on_failure is not None:
+        on_failure(kind)
+    if not lockout_on:
+        return result
     locked = lockout.record_failure(username, max_attempts)
     logger.info(
         "Face scan failed for '%s' (%s, %s); failed scans %d/%d.",
@@ -755,6 +964,76 @@ def _apply_lockout(
     return result
 
 
+def _record_attempt(
+    attempts: AttemptLog, profile: UserProfile | None, username: str, kind: str, frame: Any
+) -> None:
+    """Add a failed scan to the history. Never lets a problem there affect the sign-in."""
+    try:
+        photo = encode_photo(frame) if frame is not None else None
+    except Exception as exc:
+        logger.warning("Could not encode the photo of a failed scan: %s", exc)
+        photo = None
+    try:
+        attempts.record(username, kind, sid=profile.sid if profile is not None else "", photo=photo)
+    except Exception as exc:
+        logger.error("Could not save the failed scan to the history: %s", exc)
+
+
+class ScanCancels:
+    """Cancel flags of running and queued scans, so one tile never stops another's scan."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._scans: list[tuple[str, threading.Event]] = []
+        self._running: threading.Event | None = None
+        # Cancels that overtook their verify request on another connection.
+        self._early: deque[str] = deque(maxlen=32)
+        self._closed = False
+
+    def begin(self, scan_id: str) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            if self._closed:
+                event.set()
+            elif scan_id and scan_id in self._early:
+                self._early.remove(scan_id)
+                event.set()
+            self._scans.append((scan_id, event))
+        return event
+
+    def set_running(self, event: threading.Event | None) -> None:
+        with self._lock:
+            self._running = event
+
+    def end(self, event: threading.Event) -> None:
+        with self._lock:
+            self._scans = [s for s in self._scans if s[1] is not event]
+
+    def cancel(self, scan_id: str) -> None:
+        """Cancel one scan; without an ID (older tile) the one using the camera."""
+        with self._lock:
+            if not scan_id:
+                if self._running is not None:
+                    self._running.set()
+                return
+            events = [event for sid, event in self._scans if sid == scan_id]
+            for event in events:
+                event.set()
+            if not events:
+                self._early.append(scan_id)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for _sid, event in self._scans:
+                event.set()
+
+
+def _scan_id(msg: dict[str, Any]) -> str:
+    raw = msg.get("scan_id", "")
+    return raw if isinstance(raw, str) and len(raw) <= MAX_SCAN_ID_CHARS else ""
+
+
 def handle_request(
     msg: dict[str, Any],
     store: ProfileStore,
@@ -765,6 +1044,9 @@ def handle_request(
     config_path: Path | str | None = None,
     store_lock: threading.Lock | None = None,
     lockout: BiometricLockout | None = None,
+    cancels: ScanCancels | None = None,
+    attempts: AttemptLog | None = None,
+    grants: EnrollGrants | None = None,
 ) -> dict[str, Any]:
     """Handle one parsed IPC request dictionary and return a response dictionary.
 
@@ -790,8 +1072,27 @@ def handle_request(
     if cmd == "cancel":
         if not privileged:
             return _fail("forbidden")
-        if cancel_event is not None:
+        if cancels is not None:
+            cancels.cancel(_scan_id(msg))
+        elif cancel_event is not None:
             cancel_event.set()
+        return {"status": "ok"}
+
+    if cmd == "password_rejected":
+        # Sent by the tile when Windows refuses the password it submitted.
+        if not privileged:
+            return _fail("forbidden")
+        username = msg.get("username")
+        if not isinstance(username, str) or not username.strip():
+            return _fail("bad_request")
+        with store_lock or _DEFAULT_STORE_LOCK:
+            known = store.mark_password_rejected(username)
+        if not known:
+            return _fail("not_found")
+        logger.warning(
+            "Windows refused the saved password of '%s'; Face ID is paused until a new one is saved.",
+            username,
+        )
         return {"status": "ok"}
 
     if cmd == "verify":
@@ -823,6 +1124,11 @@ def handle_request(
             if max_attempts > 0 and lockout.is_locked(username):
                 return _fail(LOCKED_OUT_REASON)
 
+        # Submitting a refused password again could lock the Windows account.
+        profile = store.get_user(username)
+        if profile is not None and profile.password_rejected:
+            return _fail(PASSWORD_REJECTED_REASON)
+
         active_verifier = verifier if verifier is not None else IRFaceVerifier(store)
         if hasattr(active_verifier, "verify"):
             result = active_verifier.verify(
@@ -838,14 +1144,31 @@ def handle_request(
             )
         else:
             return _fail("camera_error")
-        return _apply_lockout(result, lockout, max_attempts, username, manual)
+        take_frame = getattr(active_verifier, "take_face_frame", None)
+        frame = take_frame() if callable(take_frame) else None
+
+        def _on_failure(kind: str) -> None:
+            if attempts is not None:
+                keep = load_service_config(config_path).save_failed_photos
+                _record_attempt(attempts, profile, username, kind, frame if keep else None)
+
+        return _apply_lockout(result, lockout, max_attempts, username, manual, _on_failure)
 
     if cmd in _MANAGEMENT_COMMANDS:
         if client is None:
             return _fail("forbidden")
         try:
             return _handle_management(
-                cmd, msg, store, verifier, client, config_path, store_lock or _DEFAULT_STORE_LOCK
+                cmd,
+                msg,
+                store,
+                verifier,
+                client,
+                config_path,
+                store_lock or _DEFAULT_STORE_LOCK,
+                lockout,
+                attempts,
+                grants,
             )
         except Exception as exc:
             logger.exception("Management command '%s' failed: %s", cmd, exc)
@@ -889,9 +1212,11 @@ class NamedPipeServer:
         service_mode: bool = False,
         config_path: Path | str | None = None,
         lockout: BiometricLockout | None = None,
+        attempts: AttemptLog | None = None,
     ) -> None:
         self.pipe_name = pipe_name
         self.lockout = lockout
+        self.attempts = attempts
         self.store = store if store is not None else ProfileStore(local_machine=service_mode)
         self.verifier = verifier if verifier is not None else IRFaceVerifier(self.store)
         self.service_mode = service_mode
@@ -901,14 +1226,15 @@ class NamedPipeServer:
         self._win_stop_event = win32event.CreateEvent(None, True, False, None)
         self._verify_lock = threading.Lock()
         self._store_lock = threading.Lock()
-        self._active_cancel_event = threading.Event()
+        self._cancels = ScanCancels()
+        self._grants = EnrollGrants()
         self._sa = build_pipe_security_attributes(service_mode=service_mode)
         self._first_instance = True
 
     def stop(self) -> None:
         """Signal the server accept loop and any active verification to stop."""
         self._stop_event.set()
-        self._active_cancel_event.set()
+        self._cancels.close()
         win32event.SetEvent(self._win_stop_event)
 
     def close(self) -> None:
@@ -939,7 +1265,46 @@ class NamedPipeServer:
         self._first_instance = False
         return handle
 
+    def _wait_io(self, pipe_handle: Any, ov: Any, deadline: float) -> bool:
+        """Wait for pending I/O. False (and the I/O is cancelled) on shutdown or timeout."""
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        wait_rc = win32event.WaitForMultipleObjects(
+            [ov.hEvent, self._win_stop_event], False, remaining_ms
+        )
+        if wait_rc == win32event.WAIT_OBJECT_0:
+            return True
+        win32file.CancelIo(pipe_handle)
+        try:
+            # The kernel owns the buffer until the cancelled I/O has completed.
+            win32file.GetOverlappedResult(pipe_handle, ov, True)
+        except pywintypes.error:
+            pass
+        return False
+
+    def _wait_until_client_closes(self, pipe_handle: Any) -> None:
+        """Let the client read the reply before disconnecting, which would discard it.
+
+        ``FlushFileBuffers`` would do the same, but blocks forever on a client that never reads.
+        """
+        deadline = time.monotonic() + CLIENT_IO_TIMEOUT_S
+        io_event = win32event.CreateEvent(None, True, False, None)
+        read_buf = win32file.AllocateReadBuffer(4096)
+        try:
+            while time.monotonic() < deadline:
+                win32event.ResetEvent(io_event)
+                ov = pywintypes.OVERLAPPED()
+                ov.hEvent = io_event
+                hr, _ = win32file.ReadFile(pipe_handle, read_buf, ov)
+                if hr == winerror.ERROR_IO_PENDING and not self._wait_io(pipe_handle, ov, deadline):
+                    return
+                win32file.GetOverlappedResult(pipe_handle, ov, True)
+        except pywintypes.error:
+            return  # The client closed its end.
+        finally:
+            win32api.CloseHandle(io_event)
+
     def _overlapped_read_line(self, pipe_handle: Any) -> bytes | None:
+        deadline = time.monotonic() + CLIENT_IO_TIMEOUT_S
         io_event = win32event.CreateEvent(None, True, False, None)
         read_buf = win32file.AllocateReadBuffer(4096)
         buf = bytearray()
@@ -958,15 +1323,8 @@ class NamedPipeServer:
                         break
                     raise
 
-                if hr == winerror.ERROR_IO_PENDING:
-                    wait_rc = win32event.WaitForMultipleObjects(
-                        [io_event, self._win_stop_event],
-                        False,
-                        win32event.INFINITE,
-                    )
-                    if wait_rc != win32event.WAIT_OBJECT_0:
-                        win32file.CancelIo(pipe_handle)
-                        return None
+                if hr == winerror.ERROR_IO_PENDING and not self._wait_io(pipe_handle, ov, deadline):
+                    return None
                 try:
                     n_read = win32file.GetOverlappedResult(pipe_handle, ov, True)
                 except pywintypes.error as exc:
@@ -993,17 +1351,10 @@ class NamedPipeServer:
             ov = pywintypes.OVERLAPPED()
             ov.hEvent = io_event
             hr, _ = win32file.WriteFile(pipe_handle, data, ov)
-            if hr == winerror.ERROR_IO_PENDING:
-                wait_rc = win32event.WaitForMultipleObjects(
-                    [io_event, self._win_stop_event],
-                    False,
-                    win32event.INFINITE,
-                )
-                if wait_rc != win32event.WAIT_OBJECT_0:
-                    win32file.CancelIo(pipe_handle)
-                    return
+            deadline = time.monotonic() + CLIENT_IO_TIMEOUT_S
+            if hr == winerror.ERROR_IO_PENDING and not self._wait_io(pipe_handle, ov, deadline):
+                return
             win32file.GetOverlappedResult(pipe_handle, ov, True)
-            win32file.FlushFileBuffers(pipe_handle)
         finally:
             win32api.CloseHandle(io_event)
 
@@ -1018,6 +1369,21 @@ class NamedPipeServer:
             # Unknown caller: least privilege, no identity to bind management commands to.
             return ClientIdentity(sid="", username="", domain="")
         return ident
+
+    def _run_verify(self, msg: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Run one scan at a time; a scan cancelled while queued never uses the camera."""
+        cancel_event = self._cancels.begin(_scan_id(msg))
+        try:
+            with self._verify_lock:
+                if cancel_event.is_set():
+                    return _fail("cancelled")
+                self._cancels.set_running(cancel_event)
+                try:
+                    return handle_request(msg, cancel_event=cancel_event, **kwargs)
+                finally:
+                    self._cancels.set_running(None)
+        finally:
+            self._cancels.end(cancel_event)
 
     def _handle_client(self, pipe_handle: Any) -> None:
         try:
@@ -1041,21 +1407,22 @@ class NamedPipeServer:
                     kwargs: dict[str, Any] = dict(
                         store=self.store,
                         verifier=self.verifier,
-                        cancel_event=self._active_cancel_event,
+                        cancels=self._cancels,
                         client=client,
                         config_path=self.config_path,
                         store_lock=self._store_lock,
                         lockout=self.lockout,
+                        attempts=self.attempts,
+                        grants=self._grants,
                     )
                     if parsed.get("cmd") == "verify" and client.privileged:
-                        with self._verify_lock:
-                            self._active_cancel_event.clear()
-                            response = handle_request(parsed, **kwargs)
+                        response = self._run_verify(parsed, kwargs)
                     else:
                         response = handle_request(parsed, **kwargs)
 
             payload = (json.dumps(response, ensure_ascii=True) + "\n").encode("utf-8")
             self._overlapped_write_all(pipe_handle, payload)
+            self._wait_until_client_closes(pipe_handle)
         except pywintypes.error as exc:
             if getattr(exc, "winerror", None) in (109, 232):
                 logger.debug("Pipe client disconnected cleanly (winerror=%s)", exc.winerror)

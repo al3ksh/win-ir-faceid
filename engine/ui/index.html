@@ -41,6 +41,7 @@
           </svg>
           <span id="bitlockerPillText">Disk unencrypted</span>
         </button>
+        <button class="bitlocker-pill hidden" id="btnFailedScansPill" type="button" title="Failed face scans since you last looked"></button>
         <div class="service-pill" id="headerServicePill" title="Windows Lock Screen Service Status">
           <span class="status-dot" id="headerServiceDot"></span>
           <span id="headerServiceText">Checking service</span>
@@ -387,6 +388,26 @@
               <span>10</span>
             </div>
           </div>
+          <div class="row-desc lockout-status-line hidden" id="lockoutStatusLine"></div>
+
+          <label class="toggle-row" for="toggleFailedPhotos">
+            <div class="toggle-copy">
+              <span class="row-label">Photo of failed scans</span>
+              <span class="row-desc">Keeps an infrared photo when a face was seen but not recognized. Encrypted, stays on this PC.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="toggleFailedPhotos">
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <div class="control-row failed-scans-row hidden" id="failedScansRow">
+            <div class="toggle-copy">
+              <span class="row-label">Failed scans</span>
+              <span class="row-desc" id="failedScansSummary"></span>
+            </div>
+            <button class="btn-subtle" id="btnFailedScansView" type="button">View</button>
+          </div>
         </section>
 
         <!-- Section: Sensor -->
@@ -450,11 +471,11 @@
       </div>
 
       <p class="modal-subtitle">
-        Stored locally with TPM 2.0 and machine-scoped DPAPI encryption for <strong id="pwModalUser">User</strong>.
+        <span id="pwModalSubtitle">Stored locally with TPM 2.0 and machine-scoped DPAPI encryption for</span> <strong id="pwModalUser">User</strong>.
       </p>
 
       <form id="passwordForm" class="modal-form">
-        <div class="form-field">
+        <div class="form-field" id="pwDomainField">
           <label class="field-label" for="pwDomainInput">Domain</label>
           <input type="text" id="pwDomainInput" class="text-input" value="." autocomplete="off" spellcheck="false">
         </div>
@@ -484,7 +505,7 @@
           </div>
         </div>
 
-        <div class="form-field">
+        <div class="form-field" id="pwConfirmField">
           <label class="field-label" for="pwConfirmInput">Confirm password</label>
           <div class="password-field-wrap">
             <input type="password" id="pwConfirmInput" class="text-input text-input-pw" autocomplete="current-password" required>
@@ -510,16 +531,76 @@
         </div>
 
         <p class="modal-note">
-          Enter your Windows or Microsoft Account password — not your Windows Hello PIN. Keep Domain as <code>.</code>.
+          Enter your Windows or Microsoft Account password — not your Windows Hello PIN.<span id="pwDomainNote"> Keep Domain as <code>.</code>.</span>
         </p>
+
+        <label class="toggle-row hidden" id="pwHelloRow" for="toggleHello">
+          <div class="toggle-copy">
+            <span class="row-label">Use Windows Hello next time</span>
+            <span class="row-desc">Confirm new faces with your PIN or fingerprint</span>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="toggleHello">
+            <span class="switch-track"></span>
+          </span>
+        </label>
 
         <div class="modal-error hidden" id="pwModalError"></div>
 
         <div class="modal-actions">
+          <button class="btn-secondary hidden" id="btnPwHello" type="button">Use Windows Hello</button>
           <button class="btn-secondary" id="btnPwCancel" type="button">Cancel</button>
           <button class="btn-primary" id="btnPwSave" type="submit">Save Encrypted</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Failed Scans History -->
+  <div class="modal-backdrop" id="failedScansModal" role="dialog" aria-modal="true" aria-labelledby="failedScansTitle" data-open="false" aria-hidden="true">
+    <div class="modal-sheet modal-sheet-wide">
+      <div class="modal-header">
+        <h3 class="modal-title" id="failedScansTitle">Failed scans</h3>
+        <button class="modal-close" id="btnFailedScansClose" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <p class="modal-note">The last 20 face scans that did not sign in to your account. Wrong PINs and passwords are not listed.</p>
+      <ul class="failed-scans-list" id="failedScansList"></ul>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="btnFailedScansClear" type="button">Clear history</button>
+        <button class="btn-primary" id="btnFailedScansDone" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Failed Update Notice -->
+  <div class="modal-backdrop" id="updateFailureModal" role="dialog" aria-modal="true" aria-labelledby="updateFailureTitle" data-open="false" aria-hidden="true">
+    <div class="modal-sheet modal-sheet-wide">
+      <div class="modal-header">
+        <h3 class="modal-title" id="updateFailureTitle">Update failed</h3>
+        <button class="modal-close" id="btnUpdateFailureClose" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="update-version-row">
+        <span class="update-version-line tabular" id="updateFailureVersion"></span>
+      </div>
+
+      <div class="modal-error" id="updateFailureMessage"></div>
+
+      <div class="modal-actions update-modal-actions">
+        <button class="btn-ghost" id="btnUpdateFailureDismiss" type="button">Dismiss</button>
+        <div class="update-actions-right">
+          <button class="btn-secondary" id="btnUpdateFailureGithub" type="button">View on GitHub</button>
+          <button class="btn-primary" id="btnUpdateFailureRetry" type="button">Try Again</button>
+        </div>
+      </div>
     </div>
   </div>
 

@@ -1908,3 +1908,263 @@ def test_update_config_failed_save_returns_settings_in_force() -> None:
     assert res["ok"] is False
     assert res["error"]
     assert res["config"]["max_failed_attempts"] == 1
+
+
+def _status_ctrl(tmp_path: Path, store: Any = None, **kwargs: Any) -> WinIRFaceIDController:
+    app_root = tmp_path / "install"
+    app_root.mkdir(exist_ok=True)
+    kwargs.setdefault("update_marker_path", tmp_path / "marker" / "update_pending.json")
+    return WinIRFaceIDController(
+        store=store if store is not None else _FlakyConfigStore(),
+        app_root=app_root,
+        models_dir=tmp_path / "models",
+        camera_discoverer=lambda: [],
+        service_status_provider=lambda: "running",
+        disk_encryption_provider=lambda: {"status": "unknown", "code": None, "detail": ""},
+        auto_start_server=False,
+        **kwargs,
+    )
+
+
+def test_password_rejected_reaches_the_ui(tmp_path: Path) -> None:
+    from engine.service_client import _profile_from_remote
+
+    base = {"username": "u", "domain": ".", "has_password": True}
+    assert _profile_from_remote(base).password_rejected is False
+    rejected = _profile_from_remote({**base, "password_rejected": True})
+    assert rejected.password_rejected is True
+
+    class _Store(_FlakyConfigStore):
+        def list_users(self) -> list:
+            old = SimpleNamespace(
+                username="old", domain=".", embeddings=[], has_password=True,
+                created_at="", updated_at="", looks=[],
+            )
+            return [rejected, old]
+
+    profiles = _status_ctrl(tmp_path, _Store()).get_bootstrap()["profiles"]
+    assert [p["password_rejected"] for p in profiles] == [True, False]
+
+
+def test_service_client_lockout_status_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.service_client import ServiceProfileClient
+
+    sent: list[dict] = []
+    client = ServiceProfileClient(r"\\.\pipe\unused")
+    monkeypatch.setattr(client, "_request", lambda payload: sent.append(payload) or {"status": "ok"})
+    assert client.lockout_status() == {"status": "ok"}
+    assert sent == [{"cmd": "lockout_status"}]
+
+
+def test_bootstrap_lockout_is_best_effort(tmp_path: Path) -> None:
+    from engine.service_client import ServiceRequestError
+
+    reply = {"status": "ok", "locked": True, "failed_attempts": 5, "max_failed_attempts": 5}
+    calls: list[int] = []
+
+    class _Store(_FlakyConfigStore):
+        error: Exception | None = None
+
+        def lockout_status(self) -> dict:
+            calls.append(1)
+            if self.error:
+                raise self.error
+            return reply
+
+    store = _Store()
+    ctrl = _status_ctrl(tmp_path, store)
+    # Unreachable service: not even asked.
+    assert ctrl.get_bootstrap()["lockout"] is None
+    assert calls == []
+
+    store.online = True
+    assert ctrl.get_bootstrap()["lockout"] == {
+        "failed_scans": None,
+        "locked": True,
+        "failed_attempts": 5,
+        "max_failed_attempts": 5,
+    }
+    for error in (ServiceRequestError("bad_request"), OSError("pipe")):
+        store.error = error
+        assert ctrl.get_bootstrap()["lockout"] is None
+
+    # A store without the method.
+    plain = _FlakyConfigStore()
+    plain.online = True
+    assert _status_ctrl(tmp_path, plain).get_bootstrap()["lockout"] is None
+
+
+@pytest.mark.parametrize("launched", [True, False])
+def test_install_update_writes_marker_only_after_hand_off(tmp_path: Path, launched: bool) -> None:
+    marker = tmp_path / "marker" / "update_pending.json"
+    package = tmp_path / "update.zip"
+    package.write_bytes(b"zip")
+    ctrl = _status_ctrl(
+        tmp_path,
+        update_checker=lambda: {
+            "ok": True,
+            "update_available": True,
+            "latest_version": "99.0.0",
+            "can_auto_update": True,
+            "update_asset": {"name": "u.zip", "url": f"{REPO_URL}/u.zip"},
+            "checksums_url": f"{REPO_URL}/SHA256SUMS.txt",
+        },
+        update_downloader=lambda *_a, **_kw: (package, "a" * 64),
+        update_launcher=lambda *_a: {"ok": launched, "error": None if launched else "cancelled"},
+    )
+    before = time.time()
+    assert ctrl.install_update()["started"] is True
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and ctrl.get_state()["update"]["active"]:
+        time.sleep(0.02)
+
+    assert ctrl.get_state()["update"]["ready_to_close"] is launched
+    assert marker.exists() is launched
+    if launched:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        assert data["target_version"] == "99.0.0"
+        assert before <= data["started_at"] <= time.time()
+
+
+def _failure_after(
+    tmp_path: Path,
+    result: Any = None,
+    *,
+    version: str = "99.0.0",
+    age: float = 30.0,
+    marker_text: str | None = None,
+) -> tuple[Any, Path]:
+    ctrl = _status_ctrl(tmp_path)
+    marker = tmp_path / "marker" / "update_pending.json"
+    marker.parent.mkdir(exist_ok=True)
+    started_at = time.time() - age
+    if marker_text is None:
+        marker_text = json.dumps({"target_version": version, "started_at": started_at})
+    marker.write_text(marker_text, encoding="utf-8")
+    if isinstance(result, dict):
+        result = dict(result)
+        result["finished_at"] = int(started_at) + result.get("finished_at", 10)
+        result = json.dumps(result)
+    if result is not None:
+        (tmp_path / "install" / "update_result.json").write_text(result, encoding="utf-8")
+    return ctrl.get_bootstrap()["update_failure"], marker
+
+
+def test_update_failure_without_marker(tmp_path: Path) -> None:
+    assert _status_ctrl(tmp_path).get_bootstrap()["update_failure"] is None
+
+
+@pytest.mark.parametrize("version", [__version__, "0.0.1"])
+def test_update_failure_cleared_once_version_is_reached(tmp_path: Path, version: str) -> None:
+    failure, marker = _failure_after(tmp_path, {"ok": False, "error": "x"}, version=version)
+    assert failure is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "not json", "[]", "{}", '{"target_version": "junk", "started_at": 1}',
+     '{"target_version": "99.0.0", "started_at": "soon"}'],
+)
+def test_update_failure_deletes_malformed_marker(tmp_path: Path, text: str) -> None:
+    failure, marker = _failure_after(tmp_path, marker_text=text)
+    assert failure is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("rolled_back", "suffix"), [(True, " The previous version was restored."), (False, "")]
+)
+def test_update_failure_reports_the_error(tmp_path: Path, rolled_back: bool, suffix: str) -> None:
+    failure, marker = _failure_after(
+        tmp_path,
+        {"ok": False, "error": "sc.exe start\r\nfailed", "rolled_back": rolled_back},
+        version="v99.0.0",
+    )
+    assert failure == {"version": "99.0.0", "message": f"sc.exe start failed.{suffix}"}
+    assert marker.exists()
+
+
+def test_update_failure_trims_long_errors(tmp_path: Path) -> None:
+    failure, _ = _failure_after(tmp_path, {"ok": False, "error": "x" * 1000})
+    assert len(failure["message"]) <= 201
+
+
+def test_update_failure_tolerates_clock_slack_and_bom(tmp_path: Path) -> None:
+    started = time.time() - 30
+    body = json.dumps({"ok": False, "error": "Boom.", "finished_at": int(started) - 1})
+    failure, _ = _failure_after(tmp_path, "\ufeff" + body)
+    assert failure["message"] == "Boom."
+
+
+def test_update_failure_generic_when_ok_but_still_old(tmp_path: Path) -> None:
+    failure, _ = _failure_after(tmp_path, {"ok": True, "error": ""})
+    assert failure == {"version": "99.0.0", "message": "The update did not finish."}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        "not json",
+        "[]",
+        '{"ok": "no", "finished_at": 9999999999}',
+        '{"ok": false, "error": "x"}',
+        {"ok": False, "error": "stale", "finished_at": -100},
+    ],
+)
+def test_update_failure_without_fresh_result(tmp_path: Path, result: Any) -> None:
+    failure, marker = _failure_after(tmp_path, result, age=30)
+    assert failure is None
+    assert marker.exists()
+
+    failure, _ = _failure_after(tmp_path, result, age=600)
+    assert failure == {"version": "99.0.0", "message": "The update did not finish."}
+
+
+def test_dismiss_update_failure_deletes_marker(tmp_path: Path) -> None:
+    failure, marker = _failure_after(tmp_path, {"ok": False, "error": "x"})
+    assert failure is not None
+    bridge = _JsApiBridge(_status_ctrl(tmp_path))
+    assert bridge.dismiss_update_failure() == {"ok": True}
+    assert not marker.exists()
+    assert bridge.dismiss_update_failure() == {"ok": True}
+    assert bridge.get_bootstrap()["update_failure"] is None
+
+
+def test_default_update_marker_path_is_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.gui_app import _default_update_marker_path
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    expected = tmp_path / "WinIRFaceID" / "update_pending.json"
+    assert _default_update_marker_path() == expected
+
+
+def test_failed_scan_photos_setting_and_history_reach_the_service(tmp_path: Path) -> None:
+    from engine.service_client import ServiceUnavailableError
+
+    scans = [{"at": "2026-12-22T13:00:00+00:00", "kind": "not_recognized", "new": True, "photo": "AAAA"}]
+
+    class _Store(_FlakyConfigStore):
+        cleared = 0
+
+        def view_failed_scans(self) -> list[dict]:
+            if self.cleared:
+                raise ServiceUnavailableError("gone")
+            return scans
+
+        def clear_failed_scans(self) -> None:
+            self.cleared += 1
+
+    store = _Store()
+    store.online = True
+    ctrl = _status_ctrl(tmp_path, store)
+    assert ctrl.get_bootstrap()["config"]["save_failed_photos"] is False
+    assert ctrl.update_config(0.7, False, False, 3, True)["config"]["save_failed_photos"] is True
+    # Other callers that do not know the setting must not turn it off.
+    assert ctrl.update_config(0.7, False, False)["config"]["save_failed_photos"] is True
+
+    assert ctrl.view_failed_scans() == {"ok": True, "failed_scans": scans}
+    assert ctrl.clear_failed_scans() == {"ok": True}
+    assert store.cleared == 1
+    assert ctrl.view_failed_scans()["ok"] is False

@@ -19,3 +19,9 @@ def _skip_real_logon_check(monkeypatch):
     import engine.ipc_server as ipc
 
     monkeypatch.setattr(ipc, "_validate_logon_password", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_local_appdata(monkeypatch, tmp_path_factory):
+    """Keep the GUI's update marker out of the developer's real profile."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path_factory.mktemp("localappdata")))

@@ -1422,6 +1422,69 @@ input::-ms-clear {
   color: var(--amber);
 }
 
+.lockout-status-line[data-tone="warn"] {
+  color: var(--amber);
+}
+
+.failed-scans-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.failed-scan {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.failed-scan[data-large="true"] {
+  grid-column: 1 / -1;
+}
+
+.failed-scan-photo {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  margin-bottom: 4px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+}
+
+.failed-scan[data-new="true"] .failed-scan-photo {
+  border-color: var(--amber);
+}
+
+.failed-scan-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+button.failed-scan-photo {
+  cursor: zoom-in;
+}
+
+.failed-scan[data-large="true"] button.failed-scan-photo {
+  cursor: zoom-out;
+}
+
+.failed-scan-detail {
+  color: var(--text-secondary);
+}
+
 .account-status-line[data-tone="ok"] {
   color: var(--text-secondary);
 }
@@ -2318,7 +2381,34 @@ input::-ms-clear {
 }
 
 /* Reduced Motion Accessibility */
+/* Rows shown by removing .hidden: display cannot transition, so they fade in instead. */
+#lockoutSliderBlock,
+.lockout-status-line,
+.failed-scans-row,
+.score-stats,
+.looks-list,
+.models-row,
+.modal-error,
+.update-progress-row {
+  animation: row-reveal 220ms var(--ease-fluid);
+}
+
+@keyframes row-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  #lockoutSliderBlock,
+  .lockout-status-line,
+  .failed-scans-row,
+  .score-stats,
+  .looks-list,
+  .models-row,
+  .modal-error,
+  .update-progress-row {
+    animation: none !important;
+  }
+
   .app-header,
   .stage-pane,
   .settings-pane,

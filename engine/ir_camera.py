@@ -242,8 +242,32 @@ def _get_winrt_loop() -> asyncio.AbstractEventLoop:
         return _winrt_loop
 
 
-def _run_coro_sync(coro: Any) -> Any:
-    """Run an async coroutine on the persistent WinRT event loop and return its result."""
+class CameraHungError(RuntimeError):
+    """Windows did not answer a camera call in time."""
+
+
+CAMERA_CALL_TIMEOUT_S = 10.0
+
+
+def _abandon_stuck_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """If a native call blocks the loop thread, let the next call start a fresh loop."""
+    global _winrt_loop, _winrt_loop_thread
+
+    alive = threading.Event()
+    loop.call_soon_threadsafe(alive.set)
+    if alive.wait(1.0):
+        return
+    with _winrt_loop_lock:
+        if _winrt_loop is loop:
+            _winrt_loop = None
+            _winrt_loop_thread = None
+
+
+def _run_coro_sync(coro: Any, timeout: float = CAMERA_CALL_TIMEOUT_S) -> Any:
+    """Run an async coroutine on the persistent WinRT event loop and return its result.
+
+    Raises ``CameraHungError`` if it takes longer than *timeout* seconds.
+    """
     loop = _get_winrt_loop()
     try:
         running = asyncio.get_running_loop()
@@ -252,7 +276,15 @@ def _run_coro_sync(coro: Any) -> Any:
     if running is loop:
         coro.close()
         raise RuntimeError("_run_coro_sync() cannot be called from the WinRT event loop thread")
-    return asyncio.run_coroutine_threadsafe(coro, loop).result()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        if future.done():
+            raise  # the coroutine's own timeout
+        future.cancel()
+        _abandon_stuck_loop(loop)
+        raise CameraHungError(f"Camera did not respond within {timeout:.0f} s") from None
 
 
 def discover_cameras() -> list[CameraDescriptor]:
@@ -340,6 +372,13 @@ class WinRTCameraWorker:
                 pass
             except Exception:  # noqa: BLE001
                 pass
+
+    def wait_stopped(self, timeout: float) -> bool:
+        """True once capture has ended and released the camera."""
+        if self._future is None:
+            return True
+        done, _ = concurrent.futures.wait([self._future], timeout=timeout)
+        return bool(done)
 
     def set_ir_led(self, enabled: bool) -> None:
         """Request turning the Windows Hello IR illuminator LED ON or OFF."""

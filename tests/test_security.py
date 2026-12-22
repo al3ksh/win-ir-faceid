@@ -11,7 +11,7 @@ import pytest
 if sys.platform != "win32":  # pragma: no cover - project is Windows only
     pytest.skip("Windows only", allow_module_level=True)
 
-from engine.ipc_server import ClientIdentity, handle_request
+from engine.ipc_server import ClientIdentity, EnrollGrants, handle_request
 from engine.store import (
     ProfileStore,
     clamp_service_threshold,
@@ -28,6 +28,13 @@ def _emb(seed: float = 0.1) -> list[float]:
 
 def _user(name: str = "alice", sid: str = "S-1-5-21-1-1-1-1001", **kw) -> ClientIdentity:
     return ClientIdentity(sid=sid, username=name, domain="PC", **kw)
+
+
+def _enroll(fields: dict, store, client: ClientIdentity) -> dict:
+    """profile_enroll right after a confirmed password."""
+    grants = EnrollGrants()
+    msg = {"cmd": "profile_enroll", "grant": grants.issue(client.sid), **fields}
+    return handle_request(msg, store, client=client, grants=grants)
 
 
 SYSTEM = ClientIdentity(sid="S-1-5-18", username="SYSTEM", domain="NT AUTHORITY", is_system=True, privileged=True)
@@ -126,7 +133,7 @@ def test_management_requires_identity_and_binds_to_caller(tmp_path: Path) -> Non
     assert handle_request({"cmd": "profile_get"}, store, client=SYSTEM)["reason"] == "forbidden"
 
     alice = _user("alice")
-    r = handle_request({"cmd": "profile_enroll", "embeddings": [_emb()], "append": False}, store, client=alice)
+    r = _enroll({"embeddings": [_emb()], "append": False}, store, alice)
     assert r["status"] == "ok"
     r = handle_request({"cmd": "profile_set_password", "password": "pw", "domain": "."}, store, client=alice)
     assert r["status"] == "ok"
@@ -152,19 +159,19 @@ def test_enroll_validation_limits(tmp_path: Path) -> None:
     store = ProfileStore(tmp_path / "p.enc", local_machine=False)
     alice = _user()
     too_many = [_emb(i / 100) for i in range(33)]
-    r = handle_request({"cmd": "profile_enroll", "embeddings": too_many, "append": False}, store, client=alice)
+    r = _enroll({"embeddings": too_many, "append": False}, store, alice)
     assert r["reason"] == "bad_request"
 
     batch = [_emb(i / 100) for i in range(20)]
-    assert handle_request({"cmd": "profile_enroll", "embeddings": batch, "append": False}, store, client=alice)["status"] == "ok"
-    r = handle_request({"cmd": "profile_enroll", "embeddings": batch, "append": True}, store, client=alice)
+    assert _enroll({"embeddings": batch, "append": False}, store, alice)["status"] == "ok"
+    r = _enroll({"embeddings": batch, "append": True}, store, alice)
     assert r["reason"] == "too_many_samples"
 
-    bad = handle_request({"cmd": "profile_enroll", "embeddings": [[float("nan")] * DIM]}, store, client=alice)
+    bad = _enroll({"embeddings": [[float("nan")] * DIM]}, store, alice)
     assert bad["status"] != "ok"
 
-    assert handle_request({"cmd": "profile_enroll", "embeddings": [_emb()], "append": False}, store, client=alice)["status"] == "ok"
-    mismatch = handle_request({"cmd": "profile_enroll", "embeddings": [[0.1] * (DIM + 1)], "append": True}, store, client=alice)
+    assert _enroll({"embeddings": [_emb()], "append": False}, store, alice)["status"] == "ok"
+    mismatch = _enroll({"embeddings": [[0.1] * (DIM + 1)], "append": True}, store, alice)
     assert mismatch["status"] != "ok"
 
 
@@ -196,14 +203,14 @@ def test_set_password_rejected_when_windows_refuses_it(tmp_path: Path, monkeypat
 
     seen = []
 
-    def fake_validate(username, domain, password):
+    def fake_validate(username, domain, password, sid):
         seen.append((username, domain))
         return "invalid_password"
 
     monkeypatch.setattr(ipc, "_validate_logon_password", fake_validate)
     store = ProfileStore(tmp_path / "p.enc", local_machine=False)
     alice = _user()
-    handle_request({"cmd": "profile_enroll", "embeddings": [_emb()], "append": False}, store, client=alice)
+    _enroll({"embeddings": [_emb()], "append": False}, store, alice)
     r = handle_request({"cmd": "profile_set_password", "password": "wrong", "domain": "."}, store, client=alice)
     assert r["reason"] == "invalid_password"
     assert seen == [("alice", ".")]
@@ -226,7 +233,7 @@ def test_logon_validator_maps_windows_errors(monkeypatch) -> None:
     monkeypatch.setattr(ipc.win32security, "LogonUser", failing(1909))
     assert ipc._validate_logon_password("a", ".", "p") == "account_locked"
     monkeypatch.setattr(ipc.win32security, "LogonUser", failing(1385))  # logon type not granted
-    assert ipc._validate_logon_password("a", ".", "p") is None
+    assert ipc._validate_logon_password("a", ".", "p") == ipc.PASSWORD_UNVERIFIED
 
 
 def test_service_client_rejects_pipe_server_outside_session0(monkeypatch) -> None:
@@ -279,8 +286,8 @@ def test_legacy_profile_without_looks_is_split_into_chunks(tmp_path: Path) -> No
 def test_delete_look_over_pipe_is_bound_to_caller(tmp_path: Path) -> None:
     store = ProfileStore(tmp_path / "p.enc", local_machine=False)
     alice = _user()
-    handle_request({"cmd": "profile_enroll", "embeddings": [_emb()] * 2, "append": False}, store, client=alice)
-    r = handle_request({"cmd": "profile_enroll", "embeddings": [_emb()] * 3, "append": True}, store, client=alice)
+    _enroll({"embeddings": [_emb()] * 2, "append": False}, store, alice)
+    r = _enroll({"embeddings": [_emb()] * 3, "append": True}, store, alice)
     looks = r["profile"]["looks"]
     assert [l["count"] for l in looks] == [2, 3]
 
@@ -301,8 +308,8 @@ def test_rename_look_store_and_ipc_bound_to_caller(tmp_path: Path) -> None:
     path = tmp_path / "p.enc"
     store = ProfileStore(path, local_machine=False)
     alice = _user()
-    handle_request({"cmd": "profile_enroll", "embeddings": [_emb()] * 2, "append": False}, store, client=alice)
-    r = handle_request({"cmd": "profile_enroll", "embeddings": [_emb()] * 2, "append": True}, store, client=alice)
+    _enroll({"embeddings": [_emb()] * 2, "append": False}, store, alice)
+    r = _enroll({"embeddings": [_emb()] * 2, "append": True}, store, alice)
     look_id = r["profile"]["looks"][1]["id"]
 
     # Direct store validation & persistence

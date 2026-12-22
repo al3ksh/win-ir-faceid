@@ -214,6 +214,10 @@ class UserProfile:
     password_blob: str = ""
     sid: str = ""
     looks: list[dict[str, Any]] = field(default_factory=list)
+    # Windows refused the stored password: no scans until a new one is saved.
+    password_rejected: bool = False
+    # Public half of the owner's Windows Hello key (see engine.hello); not a secret.
+    hello_key: str = ""
 
     def __post_init__(self) -> None:
         self.looks = normalize_looks(self.looks, len(self.embeddings), self.created_at)
@@ -251,6 +255,10 @@ class UserProfile:
             data["password_tpm"] = self.password_blob
         if self.sid:
             data["sid"] = self.sid
+        if self.password_rejected:
+            data["password_rejected"] = True
+        if self.hello_key:
+            data["hello_key"] = self.hello_key
         return data
 
     @classmethod
@@ -266,6 +274,8 @@ class UserProfile:
             password_blob=str(data.get("password_tpm", "") or ""),
             sid=str(data.get("sid", "") or ""),
             looks=data.get("looks") or [],
+            password_rejected=data.get("password_rejected") is True,
+            hello_key=str(data.get("hello_key", "") or ""),
         )
 
 
@@ -291,6 +301,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            # Without this a power cut can leave the renamed file empty.
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
@@ -360,6 +373,8 @@ class ServiceConfig:
     require_motion: bool = False
     require_open_eyes: bool = False
     max_failed_attempts: int = DEFAULT_MAX_FAILED_ATTEMPTS
+    # Keep an infrared photo of whoever failed a face scan (see engine.attempts).
+    save_failed_photos: bool = False
 
 
 def clamp_max_failed_attempts(value: Any) -> int:
@@ -400,6 +415,7 @@ def load_service_config(path: Path | str | None = None) -> ServiceConfig:
             require_motion=require_motion,
             require_open_eyes=require_open_eyes,
             max_failed_attempts=max_failed_attempts,
+            save_failed_photos=raw.get("save_failed_photos") is True,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         logger.warning("Failed to load service config '%s', using defaults: %s", target, exc)
@@ -414,6 +430,7 @@ def save_service_config(cfg: ServiceConfig, path: Path | str | None = None) -> P
         "require_motion": bool(cfg.require_motion),
         "require_open_eyes": bool(cfg.require_open_eyes),
         "max_failed_attempts": clamp_max_failed_attempts(cfg.max_failed_attempts),
+        "save_failed_photos": bool(cfg.save_failed_photos),
     }
     raw = (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     _atomic_write_bytes(target, raw)
@@ -442,6 +459,12 @@ class ProfileStore:
         self.use_tpm = bool(use_tpm)
         self._tpm = tpm_protector or _default_tpm_protector
         self._tpm_failed = False
+        self._backup_warned = False
+
+    @property
+    def backup_path(self) -> Path:
+        """Copy of the last saved store, used only when the main file is damaged."""
+        return self.path.with_name(self.path.name + ".bak")
 
     def _wrap_passwords(self, users: dict[str, UserProfile]) -> None:
         """Move plaintext passwords into TPM-wrapped blobs (best effort, DPAPI-only fallback)."""
@@ -467,10 +490,26 @@ class ProfileStore:
         if not self.path.is_file():
             return {}
         ciphertext = self.path.read_bytes()
-        if not ciphertext:
-            return {}
-        plaintext = dpapi_unprotect(ciphertext)
-        payload = json.loads(plaintext.decode("utf-8"))
+        try:
+            if ciphertext:
+                return self._decode(ciphertext)
+            damage: Exception = ValueError("the file is empty")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            damage = exc
+        try:
+            users = self._decode(self.backup_path.read_bytes())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if not ciphertext:
+                return {}
+            raise damage
+        if not self._backup_warned:
+            self._backup_warned = True
+            logger.warning("Profile store '%s' is damaged (%s); using its backup.", self.path, damage)
+        return users
+
+    @staticmethod
+    def _decode(ciphertext: bytes) -> dict[str, UserProfile]:
+        payload = json.loads(dpapi_unprotect(ciphertext).decode("utf-8"))
         raw_users = payload.get("users", {})
         result: dict[str, UserProfile] = {}
         for key, item in raw_users.items():
@@ -489,9 +528,50 @@ class ProfileStore:
         }
         plaintext = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         ciphertext = dpapi_protect(plaintext, local_machine=self.local_machine)
+        # Backup first: if the main write then fails, both files still agree with what the
+        # caller is told, and a deleted profile never survives only in the backup.
+        self._write_backup(ciphertext)
         _atomic_write_bytes(self.path, ciphertext)
         if self.local_machine:
             harden_file_acl(self.path)
+
+    def _write_backup(self, ciphertext: bytes) -> None:
+        try:
+            _atomic_write_bytes(self.backup_path, ciphertext)
+            if self.local_machine:
+                harden_file_acl(self.backup_path)
+        except OSError as exc:
+            logger.warning("Could not write profile backup '%s': %s", self.backup_path, exc)
+            try:
+                self.backup_path.unlink(missing_ok=True)  # never keep an outdated copy
+            except OSError:
+                pass
+
+    def sync_backup(self) -> None:
+        """At service start: repair a damaged store from its backup, or create the backup."""
+        if not self.path.is_file():
+            return
+        try:
+            ciphertext = self.path.read_bytes()
+            self._decode(ciphertext)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            try:
+                ciphertext = self.backup_path.read_bytes()
+                self._decode(ciphertext)
+                _atomic_write_bytes(self.path, ciphertext)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.error("Profile store '%s' is damaged and has no usable backup: %s", self.path, exc)
+                return
+            if self.local_machine:
+                harden_file_acl(self.path)
+            logger.warning("Profile store '%s' was damaged; restored it from the backup.", self.path)
+            return
+        try:
+            current = self.backup_path.read_bytes()
+        except OSError:
+            current = b""
+        if current != ciphertext:
+            self._write_backup(ciphertext)
 
     def migrate_to_local_machine(self) -> bool:
         """Re-encrypt an existing store with machine-scoped DPAPI and hardened NTFS ACL."""
@@ -609,12 +689,33 @@ class ProfileStore:
             existing.domain = clean_domain
             existing.password = password
             existing.password_blob = ""
+            existing.password_rejected = False
             existing.updated_at = now
             profile = existing
 
         users[key] = profile
         self._save_all(users)
         return profile
+
+    def set_hello_key(self, username: str, public_key: str) -> UserProfile:
+        """Remember the public key that proves a Windows Hello confirmation."""
+        users = self._load_all()
+        profile = users[username.strip().lower()]
+        profile.hello_key = public_key
+        profile.updated_at = _utc_now_iso()
+        self._save_all(users)
+        return profile
+
+    def mark_password_rejected(self, username: str) -> bool:
+        """Remember that Windows refused the stored password. False if there is none."""
+        users = self._load_all()
+        profile = users.get(username.strip().lower())
+        if profile is None or not profile.has_password:
+            return False
+        if not profile.password_rejected:
+            profile.password_rejected = True
+            self._save_all(users)
+        return True
 
     def delete_look(self, username: str, look_id: str) -> UserProfile:
         """Remove one enrollment pass (look) and its embeddings from a profile.

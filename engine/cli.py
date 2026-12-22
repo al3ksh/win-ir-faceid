@@ -288,12 +288,30 @@ def _resolve_serve_options(args: argparse.Namespace) -> tuple[float, bool, bool]
     return threshold, require_motion, require_open_eyes
 
 
+def _restart_hung_service() -> None:
+    """Exit after the reply is sent; the service host starts a fresh process in 2 s.
+
+    Only a new process gets the camera back once a native camera call hangs.
+    """
+    logger.critical("Restarting the service to recover the camera.")
+
+    def _exit() -> None:
+        logging.shutdown()
+        os._exit(3)
+
+    timer = threading.Timer(1.0, _exit)
+    timer.daemon = True
+    timer.start()
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    from engine.attempts import AttemptLog
     from engine.ipc_server import IRFaceVerifier, NamedPipeServer
     from engine.lockout import BiometricLockout, SessionUnlockWatcher
 
     ensure_models()
     store = ProfileStore()
+    store.sync_backup()
     threshold, require_motion, require_open_eyes = _resolve_serve_options(args)
     enrolled_count = sum(1 for u in store.list_users() if u.embeddings)
 
@@ -302,17 +320,24 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         threshold=threshold,
         require_motion=require_motion,
         require_open_eyes=require_open_eyes,
+        on_camera_hang=_restart_hung_service if args.service else None,
     )
     # The persistent failed-scan lockout only runs under the SYSTEM service: its state file
     # is ACL-restricted to SYSTEM/Administrators and the unlock watcher needs WTS access.
     lockout = BiometricLockout() if args.service else None
-    unlock_watcher = SessionUnlockWatcher(lockout) if lockout is not None else None
+    attempts = AttemptLog() if args.service else None
+    unlock_watcher = (
+        SessionUnlockWatcher(lockout, on_unlock=attempts.forget_own_cancelled)
+        if lockout is not None and attempts is not None
+        else None
+    )
     server = NamedPipeServer(
         pipe_name=args.pipe,
         store=store,
         verifier=verifier,
         service_mode=args.service,
         lockout=lockout,
+        attempts=attempts,
     )
     startup_msg = (
         f"WinIRFaceID IPC server v{__version__} listening on {args.pipe} "

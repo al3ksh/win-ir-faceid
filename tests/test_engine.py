@@ -850,12 +850,15 @@ def test_ir_face_verifier_require_motion_blocks_static_and_passes_on_motion(tmp_
         camera_discoverer=lambda: [dummy_cam],
         worker_factory=lambda **_kw: worker_static,
     )
+    assert verifier_static.take_face_frame() is None
     assert verifier_static.verify(timeout_ms=150) == {
         "status": "failed",
         "reason": "timeout",
         "face_detected": True,
         "frames_seen": True,
     }
+    assert verifier_static.take_face_frame().ndim == 3
+    assert verifier_static.take_face_frame() is None  # handed over once
 
     # Now verify 3D head motion triggers consecutive matches
     worker_motion = MagicMock()

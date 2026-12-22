@@ -302,8 +302,10 @@ class SessionUnlockWatcher:
         *,
         poll_interval: float = 1.5,
         session_lister: Callable[[], dict[int, tuple[str, bool]]] | None = None,
+        on_unlock: Callable[[str], None] | None = None,
     ) -> None:
         self._lockout = lockout
+        self._on_unlock = on_unlock
         self._poll_interval = poll_interval
         self._lister = session_lister or list_user_sessions
         self._seen_locked: dict[int, str] = {}  # session ID -> username when seen locked
@@ -328,6 +330,11 @@ class SessionUnlockWatcher:
             del self._seen_locked[session_id]
         for username in unlocked_again:
             self._lockout.reset(username, "Windows session unlocked")
+            if self._on_unlock is not None:
+                try:
+                    self._on_unlock(username)
+                except Exception as exc:  # the watcher must keep clearing lockouts
+                    logger.warning("Session unlock callback failed: %s", exc)
 
     def _run(self) -> None:
         while not self._stop.is_set():

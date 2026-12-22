@@ -96,6 +96,24 @@
     btnRemoveConfirm: $("btnRemoveConfirm"),
     btnRemoveCancel: $("btnRemoveCancel"),
     accountStatusLine: $("accountStatusLine"),
+    lockoutStatusLine: $("lockoutStatusLine"),
+    toggleFailedPhotos: $("toggleFailedPhotos"),
+    failedScansRow: $("failedScansRow"),
+    failedScansSummary: $("failedScansSummary"),
+    failedScansModal: $("failedScansModal"),
+    failedScansList: $("failedScansList"),
+    btnFailedScansPill: $("btnFailedScansPill"),
+    btnFailedScansView: $("btnFailedScansView"),
+    btnFailedScansClose: $("btnFailedScansClose"),
+    btnFailedScansDone: $("btnFailedScansDone"),
+    btnFailedScansClear: $("btnFailedScansClear"),
+    updateFailureModal: $("updateFailureModal"),
+    updateFailureVersion: $("updateFailureVersion"),
+    updateFailureMessage: $("updateFailureMessage"),
+    btnUpdateFailureClose: $("btnUpdateFailureClose"),
+    btnUpdateFailureDismiss: $("btnUpdateFailureDismiss"),
+    btnUpdateFailureGithub: $("btnUpdateFailureGithub"),
+    btnUpdateFailureRetry: $("btnUpdateFailureRetry"),
     looksList: $("looksList"),
 
     modelsRow: $("modelsRow"),
@@ -130,6 +148,15 @@
     btnPwCancel: $("btnPwCancel"),
     passwordForm: $("passwordForm"),
     pwModalUser: $("pwModalUser"),
+    pwModalTitle: $("pwModalTitle"),
+    pwModalSubtitle: $("pwModalSubtitle"),
+    pwDomainField: $("pwDomainField"),
+    pwConfirmField: $("pwConfirmField"),
+    pwDomainNote: $("pwDomainNote"),
+    btnPwSave: $("btnPwSave"),
+    btnPwHello: $("btnPwHello"),
+    pwHelloRow: $("pwHelloRow"),
+    toggleHello: $("toggleHello"),
     pwDomainInput: $("pwDomainInput"),
     pwInput: $("pwInput"),
     pwConfirmInput: $("pwConfirmInput"),
@@ -179,6 +206,8 @@
     dropdownFocusIdx: -1,
     lastAttemptedMode: null,
     lastEnrollArgs: null,
+    // Enrollment waiting for the Windows password: { user, append, hello }.
+    pendingEnroll: null,
     startupNoIrDismissed: false,
     currentErrorInfo: null,
     isRescanning: false,
@@ -371,7 +400,11 @@
         statusPrefix = "Not enrolled";
       }
 
-      if (prof.has_password) {
+      if (prof.has_password && prof.password_rejected) {
+        els.accountStatusLine.textContent =
+          `${statusPrefix} · Windows password changed. Face ID sign-in is paused until you save the new one.`;
+        els.accountStatusLine.dataset.tone = "warn";
+      } else if (prof.has_password) {
         els.accountStatusLine.textContent = `${statusPrefix} · Password saved`;
         els.accountStatusLine.dataset.tone = "ok";
       } else {
@@ -394,10 +427,12 @@
     if (!prof) renderLooksList(user, []);
 
     if (els.btnPassword) {
+      const rejected = Boolean(prof && prof.has_password && prof.password_rejected);
       const needsPassword = Boolean(
         prof && (prof.has_embeddings || prof.sample_count > 0) && !prof.has_password
       );
-      els.btnPassword.dataset.needed = needsPassword ? "true" : "false";
+      els.btnPassword.textContent = rejected ? "Update password" : "Password";
+      els.btnPassword.dataset.needed = needsPassword || rejected ? "true" : "false";
     }
 
     updateEnrollButton(mode, prof);
@@ -1276,6 +1311,7 @@
     renderAccountSection();
     renderServiceStatus(boot.service_status, boot.config_dirty);
     renderBitlockerPill(boot.disk_encryption);
+    renderLockoutStatus(boot.lockout);
   }
 
   function applyBootstrap(boot) {
@@ -1306,6 +1342,7 @@
     renderModelsRow(Boolean(boot.models_ready), null);
     renderServiceStatus(boot.service_status, boot.config_dirty);
     renderBitlockerPill(boot.disk_encryption);
+    renderLockoutStatus(boot.lockout);
     renderCameraDropdown(boot.cameras || [], boot.selected_camera ?? 0);
     state.hasIrCamera =
       boot.has_ir_camera !== undefined
@@ -1317,6 +1354,7 @@
     const cfg = config || {};
     els.toggleOpenEyes.checked = Boolean(cfg.require_open_eyes);
     els.toggleMotion.checked = Boolean(cfg.require_motion);
+    els.toggleFailedPhotos.checked = Boolean(cfg.save_failed_photos);
     const thresh = Number(cfg.threshold ?? 0.65).toFixed(2);
     els.thresholdSlider.value = thresh;
     els.thresholdValue.textContent = thresh;
@@ -1331,6 +1369,7 @@
       els.thresholdSlider,
       els.toggleLockout,
       els.lockoutSlider,
+      els.toggleFailedPhotos,
     ].forEach((el) => {
       el.disabled = !loaded;
       el.title = loaded ? "" : "Waiting for the Face ID service...";
@@ -1348,6 +1387,110 @@
     els.lockoutSliderBlock.classList.toggle("hidden", n === 0);
   }
 
+  // The counter itself is not shown: every sign-in resets it, so it would always read zero.
+  function renderLockoutStatus(lockout) {
+    const line = els.lockoutStatusLine;
+    const locked = Boolean(lockout && lockout.locked && Number(lockout.max_failed_attempts) > 0);
+    line.classList.toggle("hidden", !locked);
+    line.dataset.tone = "warn";
+    line.textContent = locked
+      ? "Locked after too many failed scans. Lock Windows (Win+L) and unlock it with PIN, fingerprint or password."
+      : "";
+    renderFailedScansSummary(lockout && lockout.failed_scans);
+  }
+
+  function renderFailedScansSummary(scans) {
+    els.failedScansRow.classList.toggle("hidden", !scans);
+    const fresh = scans ? Number(scans.new) || 0 : 0;
+    els.btnFailedScansPill.classList.toggle("hidden", fresh === 0);
+    if (!scans) return;
+    els.btnFailedScansPill.textContent = fresh === 1 ? "1 failed scan" : `${fresh} failed scans`;
+    const last = scans.last_at ? `Last: ${formatLookDate(scans.last_at)}` : "None recorded";
+    els.failedScansSummary.textContent = fresh > 0 ? `${fresh} new · ${last}` : last;
+    els.btnFailedScansView.disabled = !scans.total;
+  }
+
+  const FAILED_SCAN_KINDS = {
+    not_recognized: "Face not recognized",
+    cancelled: "Left before the scan ended",
+    no_face: "Retried, no face visible",
+  };
+
+  function failedScanItem(scan) {
+    const item = document.createElement("li");
+    item.className = "failed-scan";
+    item.dataset.new = scan.new ? "true" : "false";
+    const box = document.createElement(scan.photo ? "button" : "div");
+    box.className = "failed-scan-photo";
+    if (scan.photo) {
+      box.type = "button";
+      box.setAttribute("aria-label", "Enlarge photo");
+      const img = document.createElement("img");
+      img.src = `data:image/jpeg;base64,${scan.photo}`;
+      img.alt = "Infrared photo of the failed scan";
+      box.appendChild(img);
+      box.addEventListener("click", () => {
+        const large = item.dataset.large !== "true";
+        item.dataset.large = large ? "true" : "false";
+        box.setAttribute("aria-label", large ? "Shrink photo" : "Enlarge photo");
+        if (large) item.scrollIntoView({ block: "nearest" });
+      });
+    } else {
+      box.textContent = "No photo";
+    }
+    const when = document.createElement("span");
+    when.className = "tabular";
+    when.textContent = formatLookDate(scan.at);
+    const detail = document.createElement("span");
+    detail.className = "failed-scan-detail";
+    detail.textContent = FAILED_SCAN_KINDS[scan.kind] || "Failed scan";
+    item.append(box, when, detail);
+    return item;
+  }
+
+  function isFailedScansModalOpen() {
+    return els.failedScansModal.dataset.open === "true";
+  }
+
+  function resetClearButton() {
+    els.btnFailedScansClear.textContent = "Clear history";
+    delete els.btnFailedScansClear.dataset.confirm;
+  }
+
+  async function openFailedScansModal() {
+    const a = api();
+    if (!a) return;
+    const res = await a.view_failed_scans();
+    if (!res || !res.ok) {
+      showFeedback((res && res.error) || "Could not load failed scans.", "error");
+      return;
+    }
+    els.failedScansList.replaceChildren(...res.failed_scans.map(failedScanItem));
+    resetClearButton();
+    els.failedScansModal.dataset.open = "true";
+    els.failedScansModal.setAttribute("aria-hidden", "false");
+    refreshBootstrapData();
+  }
+
+  function closeFailedScansModal() {
+    els.failedScansModal.dataset.open = "false";
+    els.failedScansModal.setAttribute("aria-hidden", "true");
+  }
+
+  async function clearFailedScans() {
+    const a = api();
+    if (!a) return;
+    if (!els.btnFailedScansClear.dataset.confirm) {
+      els.btnFailedScansClear.dataset.confirm = "true";
+      els.btnFailedScansClear.textContent = "Delete all?";
+      return;
+    }
+    const res = await a.clear_failed_scans();
+    closeFailedScansModal();
+    if (!res || !res.ok) showFeedback((res && res.error) || "Could not clear the history.", "error");
+    refreshBootstrapData();
+  }
+
   function currentLockoutLimit() {
     return els.toggleLockout.checked ? parseInt(els.lockoutSlider.value, 10) || 1 : 0;
   }
@@ -1358,13 +1501,20 @@
     const threshold = parseFloat(els.thresholdSlider.value);
     const requireMotion = Boolean(els.toggleMotion.checked);
     const requireOpenEyes = Boolean(els.toggleOpenEyes.checked);
-    const res = await a.update_config(threshold, requireMotion, requireOpenEyes, currentLockoutLimit());
+    const res = await a.update_config(
+      threshold,
+      requireMotion,
+      requireOpenEyes,
+      currentLockoutLimit(),
+      Boolean(els.toggleFailedPhotos.checked)
+    );
     if (res && res.ok) {
       renderServiceStatus(res.service_status, res.config_dirty);
       if (state.bootstrap) state.bootstrap.config = { ...state.bootstrap.config, ...res.config };
       if (res.config && res.config.max_failed_attempts !== undefined) {
         renderLockoutControls(res.config.max_failed_attempts);
       }
+      refreshBootstrapData();
     } else {
       // Nothing was saved: put the controls back so they never show a setting that is not active.
       const saved = (res && res.config) || (state.bootstrap && state.bootstrap.config);
@@ -1386,7 +1536,8 @@
     return els.passwordModal.dataset.open === "true";
   }
 
-  function openPasswordModal() {
+  // With ``enroll`` the dialog confirms the Windows password and then starts the face scan.
+  function openPasswordModal(enroll) {
     const user = currentUsername();
     if (!user) {
       showFeedback("Enter a Windows username first.", "warn");
@@ -1395,6 +1546,23 @@
     }
     closeCameraDropdown(false);
     const prof = findProfile(user);
+    state.pendingEnroll = enroll || null;
+    // A password that is already saved only needs confirming, so the short form is enough.
+    const confirmOnly = Boolean(enroll && prof && prof.has_password && !prof.password_rejected);
+    const helloReady = confirmOnly && enroll.hello === "ready";
+    els.pwModalTitle.textContent = enroll ? "Confirm it's you" : "Logon password";
+    els.pwModalSubtitle.textContent = confirmOnly
+      ? helloReady
+        ? "To add a face, use Windows Hello or enter the Windows password of"
+        : "Adding a face needs the Windows password of"
+      : enroll
+        ? "Needed to add a face and to sign in with it. Stored encrypted on this PC for"
+        : "Stored locally with TPM 2.0 and machine-scoped DPAPI encryption for";
+    els.btnPwSave.textContent = enroll ? "Continue" : "Save Encrypted";
+    els.pwDomainField.classList.toggle("hidden", confirmOnly);
+    els.pwDomainNote.classList.toggle("hidden", confirmOnly);
+    els.pwConfirmField.classList.toggle("hidden", confirmOnly);
+    els.pwConfirmInput.required = !confirmOnly;
     els.pwModalUser.textContent = user;
     els.pwDomainInput.value = prof && prof.domain ? prof.domain : ".";
     els.pwInput.value = "";
@@ -1404,9 +1572,56 @@
     els.passwordModal.dataset.open = "true";
     els.passwordModal.setAttribute("aria-hidden", "false");
     els.pwInput.focus();
+    els.btnPwHello.classList.toggle("hidden", !helloReady);
+    offerHelloSetup(Boolean(enroll && !helloReady && enroll.hello !== "none"));
+    if (helloReady) confirmWithHello();
+  }
+
+  function offerHelloSetup(offer) {
+    els.pwHelloRow.classList.toggle("hidden", !offer);
+    els.toggleHello.checked = offer;
+  }
+
+  function showPasswordModalError(message) {
+    els.pwModalError.textContent = message;
+    els.pwModalError.classList.remove("hidden");
+  }
+
+  // PIN or fingerprint instead of the password; the password field stays usable meanwhile.
+  async function confirmWithHello() {
+    const a = api();
+    const enroll = state.pendingEnroll;
+    if (!a || !enroll || els.btnPwHello.disabled) return;
+    els.pwModalError.classList.add("hidden");
+    els.btnPwHello.disabled = true;
+    els.btnPwHello.textContent = "Waiting for Hello…";
+    let res;
+    try {
+      res = await a.confirm_with_hello(enroll.user);
+    } finally {
+      els.btnPwHello.disabled = false;
+      els.btnPwHello.textContent = "Use Windows Hello";
+    }
+    // Closed, or confirmed with the password, while the prompt was open.
+    if (state.pendingEnroll !== enroll) return;
+    if (res && res.ok) {
+      closePasswordModal();
+      await runEnrollAction(enroll.user, enroll.append, true);
+      return;
+    }
+    const reason = res && res.reason;
+    if (reason === "hello_key_missing" || reason === "hello_not_set") {
+      els.btnPwHello.classList.add("hidden");
+      offerHelloSetup(true);
+    }
+    if (reason !== "hello_cancelled") {
+      showPasswordModalError((res && res.error) || "Windows Hello failed. Use your password.");
+    }
+    els.pwInput.focus();
   }
 
   function closePasswordModal() {
+    state.pendingEnroll = null;
     els.pwInput.value = "";
     els.pwConfirmInput.value = "";
     resetPasswordVisibility();
@@ -1534,6 +1749,45 @@
     els.updateModal.setAttribute("aria-hidden", "true");
   }
 
+  function isUpdateFailureModalOpen() {
+    return els.updateFailureModal.dataset.open === "true";
+  }
+
+  function openUpdateFailureModal(failure) {
+    if (!failure) return;
+    els.updateFailureVersion.textContent = `Update to v${failure.version}`;
+    els.updateFailureMessage.textContent = failure.message;
+    els.updateFailureModal.dataset.open = "true";
+    els.updateFailureModal.setAttribute("aria-hidden", "false");
+  }
+
+  async function dismissUpdateFailure() {
+    els.updateFailureModal.dataset.open = "false";
+    els.updateFailureModal.setAttribute("aria-hidden", "true");
+    const a = api();
+    if (a && typeof a.dismiss_update_failure === "function") await a.dismiss_update_failure();
+  }
+
+  async function retryFailedUpdate() {
+    const a = api();
+    if (!a) return;
+    els.btnUpdateFailureRetry.disabled = true;
+    try {
+      const res = await a.check_for_updates();
+      if (res && res.ok && res.update_available) {
+        await dismissUpdateFailure();
+        applyUpdateBadge(res);
+        openUpdateModal(res);
+      } else {
+        showFeedback((res && res.error) || "Unable to check for updates.", "warn");
+      }
+    } catch (_err) {
+      showFeedback("Unable to check for updates.", "warn");
+    } finally {
+      els.btnUpdateFailureRetry.disabled = false;
+    }
+  }
+
   function isBitlockerModalOpen() {
     return Boolean(els.bitlockerModal && els.bitlockerModal.dataset.open === "true");
   }
@@ -1558,13 +1812,15 @@
     els.bitlockerModal.setAttribute("aria-hidden", "true");
   }
 
-  async function runEnrollAction(user, append) {
+  async function runEnrollAction(user, append, passwordConfirmed = false) {
     const a = api();
     if (!a) return;
     state.lastAttemptedMode = "enroll";
     state.lastEnrollArgs = { user, append };
     const res = await a.start_enroll(user, append);
-    if (res && !res.ok) {
+    if (res && res.auth_required && !passwordConfirmed) {
+      openPasswordModal({ user, append, hello: res.hello || "none" });
+    } else if (res && !res.ok) {
       if (res.error_info || (res.state && res.state.error_info)) {
         if (!res.state || !res.state.error_info) {
           renderStageErrorOverlay(res.error_info);
@@ -1731,7 +1987,8 @@
       renderAccountSection();
     });
 
-    els.btnPassword.addEventListener("click", openPasswordModal);
+    els.btnPassword.addEventListener("click", () => openPasswordModal());
+    els.btnPwHello.addEventListener("click", confirmWithHello);
     els.btnPwClose.addEventListener("click", closePasswordModal);
     els.btnPwCancel.addEventListener("click", closePasswordModal);
 
@@ -1752,6 +2009,14 @@
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        if (isUpdateFailureModalOpen()) {
+          dismissUpdateFailure();
+          return;
+        }
+        if (isFailedScansModalOpen()) {
+          closeFailedScansModal();
+          return;
+        }
         if (isBitlockerModalOpen()) {
           closeBitlockerModal();
           return;
@@ -1775,7 +2040,9 @@
       ev.preventDefault();
       const a = api();
       if (!a) return;
-      const user = currentUsername();
+      if (els.btnPwSave.disabled) return;
+      const enroll = state.pendingEnroll;
+      const user = enroll ? enroll.user : currentUsername();
       const domain = (els.pwDomainInput.value || ".").trim() || ".";
       const pw = els.pwInput.value;
       const confirm = els.pwConfirmInput.value;
@@ -1785,13 +2052,19 @@
         els.pwModalError.classList.remove("hidden");
         return;
       }
-      if (pw !== confirm) {
+      if (els.pwConfirmInput.required && pw !== confirm) {
         els.pwModalError.textContent = "Passwords do not match.";
         els.pwModalError.classList.remove("hidden");
         return;
       }
 
-      const res = await a.save_password(user, domain, pw);
+      els.btnPwSave.disabled = true;
+      let res;
+      try {
+        res = await a.save_password(user, domain, pw);
+      } finally {
+        els.btnPwSave.disabled = false;
+      }
       if (!res.ok) {
         els.pwModalError.textContent = res.error || "Failed to save password.";
         els.pwModalError.classList.remove("hidden");
@@ -1800,7 +2073,27 @@
       state.profiles = res.profiles || [];
       renderProfileDatalist();
       renderAccountSection();
+      // Closed while Windows was checking the password: do not start the camera.
+      if (enroll && state.pendingEnroll !== enroll) return;
+      if (enroll && els.toggleHello.checked) {
+        els.btnPwSave.disabled = true;
+        let hello;
+        try {
+          hello = await a.enable_hello(user);
+        } finally {
+          els.btnPwSave.disabled = false;
+        }
+        if (state.pendingEnroll !== enroll) return;
+        if (!hello || !hello.ok) {
+          // Optional extra: the password was accepted, so the scan goes ahead.
+          showFeedback("Windows Hello was not turned on. You can do it next time.", "warn");
+        }
+      }
       closePasswordModal();
+      if (enroll) {
+        await runEnrollAction(enroll.user, enroll.append, true);
+        return;
+      }
       showFeedback(`Saved DPAPI credentials for '${user}'.`, "ok");
     });
 
@@ -1843,6 +2136,15 @@
 
     els.toggleOpenEyes.addEventListener("change", persistSecurityConfig);
     els.toggleMotion.addEventListener("change", persistSecurityConfig);
+    els.toggleFailedPhotos.addEventListener("change", persistSecurityConfig);
+    els.btnFailedScansPill.addEventListener("click", openFailedScansModal);
+    els.btnFailedScansView.addEventListener("click", openFailedScansModal);
+    els.btnFailedScansClose.addEventListener("click", closeFailedScansModal);
+    els.btnFailedScansDone.addEventListener("click", closeFailedScansModal);
+    els.btnFailedScansClear.addEventListener("click", clearFailedScans);
+    els.failedScansModal.addEventListener("click", (ev) => {
+      if (ev.target === els.failedScansModal) closeFailedScansModal();
+    });
 
     els.thresholdSlider.addEventListener("input", () => {
       renderScoreStats();
@@ -2023,6 +2325,20 @@
       });
     }
 
+    els.btnUpdateFailureClose.addEventListener("click", dismissUpdateFailure);
+    els.btnUpdateFailureDismiss.addEventListener("click", dismissUpdateFailure);
+    els.btnUpdateFailureRetry.addEventListener("click", retryFailedUpdate);
+    els.btnUpdateFailureGithub.addEventListener("click", async () => {
+      const a = api();
+      if (!a) return;
+      const repoUrl = state.bootstrap && state.bootstrap.repo_url;
+      const res = await a.open_external_url(repoUrl ? `${repoUrl}/releases` : null);
+      if (res && !res.ok && res.error) showFeedback(res.error, "warn");
+    });
+    els.updateFailureModal.addEventListener("click", (ev) => {
+      if (ev.target === els.updateFailureModal) dismissUpdateFailure();
+    });
+
     if (els.btnUpdateClose) {
       els.btnUpdateClose.addEventListener("click", closeUpdateModal);
     }
@@ -2089,6 +2405,8 @@
       try {
         const res = await a.refresh_service_status();
         if (res && res.ok) renderServiceStatus(res.service_status, res.config_dirty);
+        // The lockout and a rejected password change on the lock screen, while we are away.
+        await refreshBootstrapData();
       } catch (_err) {
         // Ignore transient focus errors
       }
@@ -2102,6 +2420,7 @@
     const a = api();
     const boot = await a.get_bootstrap();
     applyBootstrap(boot);
+    openUpdateFailureModal(boot.update_failure);
     const live = await a.get_state();
     renderLiveState(live);
 
