@@ -115,12 +115,15 @@ public:
     void DetachProvider();
     void StartScan(bool manual = false);
     void CancelScanAndWait();
+    void SignalCancel();
 
 private:
     ~WinIRFaceIDCredential();
 
     void UpdateStatusText(const std::wstring& newText, bool updateButtonState);
     void WipeVerifiedCredentialsLocked();
+    bool HideRetryLocked() const { return _scanning || _lockedOut || _passwordOutdated; }
+    void ShowReadyToScan();
 
     void EnsureAnimThreadStarted();
     void StopAnimThreadAndWait();
@@ -158,6 +161,9 @@ private:
     bool _scanning = false;
     bool _manualScan = false;
     bool _lockedOut = false;
+    bool _passwordOutdated = false; // reported by the service, asked anew on every scan
+    bool _passwordRefused = false;  // Windows refused it on this tile: never submit it again
+    int _cancelWaiters = 0;         // threads blocked in CancelScanAndWait
     bool _hasVerifiedCred = false;
     std::wstring _statusText = L"IR Face ID";
 

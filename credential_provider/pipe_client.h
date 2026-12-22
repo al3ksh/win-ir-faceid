@@ -91,7 +91,8 @@ PingResult Ping(DWORD timeoutMs = 2000, HANDLE cancelEvent = nullptr);
 // Requests face verification via {"cmd":"verify","username":...,"timeout_ms":...},
 // adding "manual":true when the user asked for this scan with the retry button.
 // Returns true if a face matched, and returns immediately when cancelEvent is signaled
-// without hanging LogonUI.exe.
+// without hanging LogonUI.exe. While the service is still starting (boot, restart) it
+// waits for the pipe instead of failing at once.
 bool VerifyFace(
     const std::wstring& username,
     DWORD timeoutMs,
@@ -100,6 +101,10 @@ bool VerifyFace(
     bool manual = false);
 
 // Sends a best-effort {"cmd":"cancel"} request to turn off the IR LED immediately.
-bool SendCancel(DWORD timeoutMs = 500);
+// scanId names the scan to stop; when empty, the one using the camera is stopped.
+bool SendCancel(DWORD timeoutMs = 500, const std::string& scanId = {});
+
+// Tells the service that Windows refused the stored password, so it stops handing it out.
+bool ReportPasswordRejected(const std::wstring& username, DWORD timeoutMs = 1500);
 
 } // namespace pipe_client

@@ -354,8 +354,53 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType)
     }
 }
 
-void RunSupervisorLoop(const std::filesystem::path& repoRoot, bool consoleMode)
+// Lets Windows restart this host if it crashes; it already restarts Python by itself.
+// Set here so that it also reaches installations that only ever get delta updates.
+void EnsureRestartOnFailure()
 {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr)
+    {
+        return;
+    }
+    // SERVICE_START is required to register restart actions.
+    SC_HANDLE service = OpenServiceW(
+        scm, kServiceName, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START);
+    if (service != nullptr)
+    {
+        std::vector<BYTE> buffer(8192);
+        DWORD needed = 0;
+        const bool configured =
+            !QueryServiceConfig2W(
+                service, SERVICE_CONFIG_FAILURE_ACTIONS, buffer.data(),
+                static_cast<DWORD>(buffer.size()), &needed) ||
+            reinterpret_cast<const SERVICE_FAILURE_ACTIONSW*>(buffer.data())->cActions > 0;
+        if (!configured)
+        {
+            SC_ACTION restarts[3] = {
+                { SC_ACTION_RESTART, 5000 },
+                { SC_ACTION_RESTART, 5000 },
+                { SC_ACTION_RESTART, 60000 },
+            };
+            SERVICE_FAILURE_ACTIONSW actions{};
+            actions.dwResetPeriod = 24 * 60 * 60;
+            actions.cActions = ARRAYSIZE(restarts);
+            actions.lpsaActions = restarts;
+            ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &actions);
+
+            // Also when the host stops by itself with an error code.
+            SERVICE_FAILURE_ACTIONS_FLAG flag{ TRUE };
+            ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag);
+        }
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(scm);
+}
+
+// Returns the Win32 error that ended the loop, NO_ERROR after a requested stop.
+DWORD RunSupervisorLoop(const std::filesystem::path& repoRoot, bool consoleMode)
+{
+    DWORD result = NO_ERROR;
     HANDLE hLog = INVALID_HANDLE_VALUE;
     HANDLE hNullIn = INVALID_HANDLE_VALUE;
     if (!consoleMode)
@@ -485,6 +530,7 @@ void RunSupervisorLoop(const std::filesystem::path& repoRoot, bool consoleMode)
         }
 
         const DWORD waitErr = GetLastError();
+        result = (waitErr != NO_ERROR) ? waitErr : ERROR_GEN_FAILURE;
         WriteHostLog(
             hLog,
             consoleMode,
@@ -508,6 +554,7 @@ void RunSupervisorLoop(const std::filesystem::path& repoRoot, bool consoleMode)
     {
         CloseHandle(hLog);
     }
+    return result;
 }
 
 void WINAPI ServiceMain(DWORD dwArgc, LPWSTR* lpszArgv)
@@ -546,11 +593,12 @@ void WINAPI ServiceMain(DWORD dwArgc, LPWSTR* lpszArgv)
     }
 
     ReportServiceStatus(SERVICE_RUNNING, NO_ERROR, 0);
-    RunSupervisorLoop(repoRoot, false);
+    EnsureRestartOnFailure();
+    const DWORD result = RunSupervisorLoop(repoRoot, false);
 
     CloseHandle(g_stopEvent);
     g_stopEvent = nullptr;
-    ReportServiceStatus(SERVICE_STOPPED, NO_ERROR, 0);
+    ReportServiceStatus(SERVICE_STOPPED, result, 0);
 }
 
 void PrintUsage()

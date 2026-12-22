@@ -46,6 +46,8 @@ public:
     // Called by child credentials when face verification produces valid logon data.
     void NotifyCredentialsChanged();
     bool ShouldDeferInitialUnlockScan();
+    // The selected tile takes the camera over from scans of other accounts.
+    void CancelOtherScans(const WinIRFaceIDCredential* keep);
 
 private:
     ~WinIRFaceIDProvider();

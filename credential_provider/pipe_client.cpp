@@ -9,6 +9,10 @@ namespace
 {
 
 constexpr DWORD kPipeConnectWaitSliceMs = 100;
+constexpr DWORD kServiceStartPollMs = 200;
+constexpr ULONGLONG kServiceStartWaitMs = 25000;
+constexpr ULONGLONG kServiceMissingWaitMs = 2000;
+constexpr ULONGLONG kBootPeriodMs = 120000;
 
 bool IsCancelSignaled(HANDLE cancelEvent)
 {
@@ -177,6 +181,68 @@ HANDLE OpenPipeWithCancel(ULONGLONG deadlineTick, HANDLE cancelEvent, DWORD& out
             }
         }
     }
+}
+
+// The pipe appears only once Python and OpenCV are loaded, several seconds after the
+// service itself reports that it is running.
+bool IsServiceStarting()
+{
+    bool starting = false;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr)
+    {
+        return false;
+    }
+    SC_HANDLE service = OpenServiceW(scm, L"WinIRFaceIDService", SERVICE_QUERY_STATUS);
+    if (service != nullptr)
+    {
+        SERVICE_STATUS status{};
+        if (QueryServiceStatus(service, &status))
+        {
+            starting = status.dwCurrentState == SERVICE_RUNNING
+                || status.dwCurrentState == SERVICE_START_PENDING
+                || GetTickCount64() < kBootPeriodMs;
+        }
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(scm);
+    return starting;
+}
+
+HANDLE OpenPipeWhenServiceReady(DWORD busyTimeoutMs, HANDLE cancelEvent, DWORD& outError)
+{
+    const ULONGLONG started = GetTickCount64();
+    for (;;)
+    {
+        HANDLE hPipe = OpenPipeWithCancel(GetTickCount64() + busyTimeoutMs, cancelEvent, outError);
+        if (hPipe != INVALID_HANDLE_VALUE || outError != ERROR_FILE_NOT_FOUND)
+        {
+            return hPipe;
+        }
+
+        const ULONGLONG limit = IsServiceStarting() ? kServiceStartWaitMs : kServiceMissingWaitMs;
+        if (GetTickCount64() - started >= limit)
+        {
+            return INVALID_HANDLE_VALUE;
+        }
+        if (cancelEvent == nullptr)
+        {
+            Sleep(kServiceStartPollMs);
+        }
+        else if (WaitForSingleObject(cancelEvent, kServiceStartPollMs) == WAIT_OBJECT_0)
+        {
+            outError = ERROR_OPERATION_ABORTED;
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
+std::string NewScanId()
+{
+    static volatile LONG counter = 0;
+    std::ostringstream oss;
+    oss << GetCurrentProcessId() << '-' << GetTickCount64() << '-' << InterlockedIncrement(&counter);
+    return oss.str();
 }
 
 IoWaitOutcome WriteAllOverlapped(
@@ -835,7 +901,11 @@ PingResult Ping(DWORD timeoutMs, HANDLE cancelEvent)
     return result;
 }
 
-bool SendCancel(DWORD timeoutMs)
+namespace
+{
+
+// Sends one request and returns true if the service answered {"status":"ok"}.
+bool SendSimpleRequest(const std::string& request, DWORD timeoutMs)
 {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max<DWORD>(timeoutMs, 100));
     DWORD winErr = ERROR_SUCCESS;
@@ -845,7 +915,6 @@ bool SendCancel(DWORD timeoutMs)
         return false;
     }
 
-    const std::string request = "{\"cmd\":\"cancel\"}\n";
     if (WriteAllOverlapped(hPipe, request, nullptr, deadline, winErr) != IoWaitOutcome::Completed)
     {
         CloseHandle(hPipe);
@@ -864,6 +933,23 @@ bool SendCancel(DWORD timeoutMs)
     return ok;
 }
 
+} // namespace
+
+bool SendCancel(DWORD timeoutMs, const std::string& scanId)
+{
+    return SendSimpleRequest(
+        scanId.empty() ? "{\"cmd\":\"cancel\"}\n"
+                       : "{\"cmd\":\"cancel\",\"scan_id\":\"" + JsonEscape(scanId) + "\"}\n",
+        timeoutMs);
+}
+
+bool ReportPasswordRejected(const std::wstring& username, DWORD timeoutMs)
+{
+    return SendSimpleRequest(
+        "{\"cmd\":\"password_rejected\",\"username\":\"" + JsonEscape(WideToUtf8(username)) + "\"}\n",
+        timeoutMs);
+}
+
 bool VerifyFace(
     const std::wstring& username,
     DWORD timeoutMs,
@@ -873,12 +959,14 @@ bool VerifyFace(
 {
     outResult.Clear();
     const DWORD effectiveTimeoutMs = (timeoutMs == 0) ? kDefaultVerifyTimeoutMs : timeoutMs;
+
+    DWORD winErr = ERROR_SUCCESS;
+    HANDLE hPipe = OpenPipeWhenServiceReady(effectiveTimeoutMs, cancelEvent, winErr);
+
     // Allow slightly longer IPC wait than the engine's internal verify timeout so the
     // server can cleanly return its {"status":"failed","reason":"timeout"} JSON frame.
     const ULONGLONG ipcDeadline = GetTickCount64() + static_cast<ULONGLONG>(effectiveTimeoutMs) + 3000ULL;
 
-    DWORD winErr = ERROR_SUCCESS;
-    HANDLE hPipe = OpenPipeWithCancel(ipcDeadline, cancelEvent, winErr);
     if (hPipe == INVALID_HANDLE_VALUE)
     {
         if (winErr == ERROR_OPERATION_ABORTED)
@@ -899,9 +987,11 @@ bool VerifyFace(
         return false;
     }
 
+    const std::string scanId = NewScanId();
     std::ostringstream reqStream;
     reqStream << "{\"cmd\":\"verify\",\"username\":\""
               << JsonEscape(WideToUtf8(username))
+              << "\",\"scan_id\":\"" << scanId
               << "\",\"timeout_ms\":" << effectiveTimeoutMs
               << (manual ? ",\"manual\":true}\n" : "}\n");
     std::string request = reqStream.str();
@@ -913,7 +1003,7 @@ bool VerifyFace(
         CloseHandle(hPipe);
         if (writeOutcome == IoWaitOutcome::Cancelled)
         {
-            SendCancel(300);
+            SendCancel(300, scanId);
             outResult.status = VerifyStatus::Cancelled;
             outResult.reason = L"cancelled";
         }
@@ -939,13 +1029,13 @@ bool VerifyFace(
         SecureWipeString(responseLine);
         if (readOutcome == IoWaitOutcome::Cancelled)
         {
-            SendCancel(300);
+            SendCancel(300, scanId);
             outResult.status = VerifyStatus::Cancelled;
             outResult.reason = L"cancelled";
         }
         else if (readOutcome == IoWaitOutcome::TimedOut)
         {
-            SendCancel(300);
+            SendCancel(300, scanId);
             outResult.status = VerifyStatus::Failed;
             outResult.reason = L"timeout";
         }

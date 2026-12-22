@@ -241,6 +241,27 @@ bool WinIRFaceIDProvider::ShouldDeferInitialUnlockScan()
     return false;
 }
 
+void WinIRFaceIDProvider::CancelOtherScans(const WinIRFaceIDCredential* keep)
+{
+    std::vector<WinIRFaceIDCredential*> others;
+    EnterCriticalSection(&_cs);
+    for (WinIRFaceIDCredential* cred : _credentials)
+    {
+        if (cred != nullptr && cred != keep)
+        {
+            cred->AddRef();
+            others.push_back(cred);
+        }
+    }
+    LeaveCriticalSection(&_cs);
+
+    for (WinIRFaceIDCredential* cred : others)
+    {
+        cred->SignalCancel();
+        cred->Release();
+    }
+}
+
 DWORD WINAPI WinIRFaceIDProvider::AutoScanWatcherThreadProc(LPVOID param)
 {
     auto* ctx = static_cast<AutoScanWatcherContext*>(param);

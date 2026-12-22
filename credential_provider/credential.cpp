@@ -13,6 +13,20 @@
 #include <cstring>
 #include <vector>
 
+// <ntstatus.h> clashes with the subset <windows.h> already defines.
+#ifndef STATUS_WRONG_PASSWORD
+#define STATUS_WRONG_PASSWORD ((NTSTATUS)0xC000006AL)
+#endif
+#ifndef STATUS_LOGON_FAILURE
+#define STATUS_LOGON_FAILURE ((NTSTATUS)0xC000006DL)
+#endif
+#ifndef STATUS_PASSWORD_EXPIRED
+#define STATUS_PASSWORD_EXPIRED ((NTSTATUS)0xC0000071L)
+#endif
+#ifndef STATUS_PASSWORD_MUST_CHANGE
+#define STATUS_PASSWORD_MUST_CHANGE ((NTSTATUS)0xC0000224L)
+#endif
+
 namespace
 {
 
@@ -24,12 +38,30 @@ constexpr wchar_t kStatusServiceOffline[] = L"Face ID service offline - use Fing
 constexpr wchar_t kStatusNoPassword[] = L"Face recognized, but no saved credential - use Fingerprint or PIN";
 constexpr wchar_t kStatusSignInFailed[] = L"Sign-in failed - use Fingerprint or PIN";
 constexpr wchar_t kStatusLockedOut[] = L"Try another method";
+constexpr wchar_t kStatusPasswordOutdated[] = L"Saved password is outdated";
+constexpr wchar_t kMessagePasswordOutdated[] =
+    L"Windows no longer accepts the password saved for Face ID. "
+    L"Sign in another way, then enter the new password in the IR Face ID app.";
 
 constexpr DWORD kEnterFrameMs = 25;
 constexpr DWORD kScanFrameMs = 28;
 constexpr DWORD kUnlockFrameMs = 25;
 constexpr DWORD kFailFrameMs = 25;
 constexpr DWORD kUnlockPreviewWaitMs = 300;
+
+// Failures that repeat with the same stored password. Resubmitting it on every scan
+// could lock the Windows account.
+bool IsPasswordRefused(NTSTATUS status, NTSTATUS substatus)
+{
+    for (const NTSTATUS s : { status, substatus })
+    {
+        if (s == STATUS_PASSWORD_EXPIRED || s == STATUS_PASSWORD_MUST_CHANGE || s == STATUS_WRONG_PASSWORD)
+        {
+            return true;
+        }
+    }
+    return status == STATUS_LOGON_FAILURE;
+}
 
 std::wstring GetLocalComputerNetbiosName()
 {
@@ -658,11 +690,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::Advise(ICredentialProviderCredentialEvents
         {
             if (provider != nullptr && provider->ShouldDeferInitialUnlockScan())
             {
-                EnterCriticalSection(&_cs);
-                _lockedOut = false;
-                LeaveCriticalSection(&_cs);
-                SetHeroAnimState(HeroAnimState::Idle);
-                UpdateStatusText(kStatusReadyDeferred, true);
+                ShowReadyToScan();
             }
             else
             {
@@ -751,11 +779,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::SetSelected(BOOL* pbAutoLogon)
     {
         if (provider != nullptr && provider->ShouldDeferInitialUnlockScan())
         {
-            EnterCriticalSection(&_cs);
-            _lockedOut = false;
-            LeaveCriticalSection(&_cs);
-            SetHeroAnimState(HeroAnimState::Idle);
-            UpdateStatusText(kStatusReadyDeferred, true);
+            ShowReadyToScan();
         }
         else
         {
@@ -795,7 +819,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetFieldState(
     }
 
     EnterCriticalSection(&_cs);
-    const bool hideRetry = _scanning || _lockedOut;
+    const bool hideRetry = HideRetryLocked();
     LeaveCriticalSection(&_cs);
 
     switch (dwFieldID)
@@ -1003,7 +1027,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     std::wstring password;
     bool hasCred = false;
     bool isScanning = false;
-    bool lockedOut = false;
+    bool blocked = false;
 
     EnterCriticalSection(&_cs);
     if (_hasVerifiedCred && !_verifiedPassword.empty() && !_verifiedUsername.empty())
@@ -1017,7 +1041,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     else
     {
         isScanning = _scanning;
-        lockedOut = _lockedOut;
+        blocked = _lockedOut || _passwordOutdated;
     }
     LeaveCriticalSection(&_cs);
 
@@ -1025,7 +1049,7 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
     {
         // Clicking the "Retry IR Scan" submit button triggers GetSerialization;
         // restart scanning if idle without dismissing the credential tile.
-        if (!isScanning && !lockedOut)
+        if (!isScanning && !blocked)
         {
             StartScan(true);
         }
@@ -1107,24 +1131,38 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetSerialization(
 
 IFACEMETHODIMP WinIRFaceIDCredential::ReportResult(
     NTSTATUS ntsStatus,
-    NTSTATUS /*ntsSubstatus*/,
+    NTSTATUS ntsSubstatus,
     LPWSTR* ppszOptionalStatusText,
     CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon)
 {
+    const bool passwordRefused = ntsStatus < 0 && IsPasswordRefused(ntsStatus, ntsSubstatus);
+
     EnterCriticalSection(&_cs);
     WipeVerifiedCredentialsLocked();
-    if (ntsStatus < 0)
+    if (passwordRefused)
+    {
+        _passwordRefused = true;
+        _passwordOutdated = true;
+        _statusText = kStatusPasswordOutdated;
+    }
+    else if (ntsStatus < 0)
     {
         _statusText = kStatusSignInFailed;
     }
     LeaveCriticalSection(&_cs);
+
+    if (passwordRefused)
+    {
+        pipe_client::ReportPasswordRejected(_userName);
+        UpdateStatusText(kStatusPasswordOutdated, true);
+    }
 
     if (ppszOptionalStatusText != nullptr)
     {
         *ppszOptionalStatusText = nullptr;
         if (ntsStatus < 0)
         {
-            SHStrDupW(kStatusSignInFailed, ppszOptionalStatusText);
+            SHStrDupW(passwordRefused ? kMessagePasswordOutdated : kStatusSignInFailed, ppszOptionalStatusText);
         }
     }
     if (pcpsiOptionalStatusIcon != nullptr)
@@ -1149,15 +1187,38 @@ IFACEMETHODIMP WinIRFaceIDCredential::GetUserSid(LPWSTR* sid)
     return SHStrDupW(_userSid.c_str(), sid);
 }
 
+void WinIRFaceIDCredential::ShowReadyToScan()
+{
+    EnterCriticalSection(&_cs);
+    _lockedOut = false;
+    _passwordOutdated = _passwordRefused;
+    const bool refused = _passwordRefused;
+    LeaveCriticalSection(&_cs);
+    SetHeroAnimState(HeroAnimState::Idle);
+    UpdateStatusText(refused ? kStatusPasswordOutdated : kStatusReadyDeferred, true);
+}
+
 void WinIRFaceIDCredential::StartScan(bool manual)
 {
     HANDLE threadToClose = nullptr;
+    WinIRFaceIDProvider* provider = nullptr;
 
     EnterCriticalSection(&_cs);
     if (_scanning || _pProvider == nullptr || _cancelEvent == nullptr)
     {
         LeaveCriticalSection(&_cs);
         return;
+    }
+    if (_passwordRefused)
+    {
+        LeaveCriticalSection(&_cs);
+        ShowReadyToScan();
+        return;
+    }
+    if (_selected)
+    {
+        provider = _pProvider;
+        provider->AddRef();
     }
 
     // Reap any previously finished scan thread handle before starting a new one.
@@ -1175,6 +1236,7 @@ void WinIRFaceIDCredential::StartScan(bool manual)
     {
         // Tile selected or lock screen shown again: ask the service anew.
         _lockedOut = false;
+        _passwordOutdated = false;
     }
     _statusText = kStatusScanning;
     AddRef(); // Balanced in ScanThreadProc before exit
@@ -1189,6 +1251,12 @@ void WinIRFaceIDCredential::StartScan(bool manual)
         _statusText = kStatusFailed;
     }
     LeaveCriticalSection(&_cs);
+
+    if (provider != nullptr)
+    {
+        provider->CancelOtherScans(this);
+        provider->Release();
+    }
 
     if (threadToClose != nullptr)
     {
@@ -1209,6 +1277,16 @@ void WinIRFaceIDCredential::StartScan(bool manual)
     }
 }
 
+void WinIRFaceIDCredential::SignalCancel()
+{
+    EnterCriticalSection(&_cs);
+    if (_scanning && _cancelEvent != nullptr)
+    {
+        SetEvent(_cancelEvent);
+    }
+    LeaveCriticalSection(&_cs);
+}
+
 void WinIRFaceIDCredential::CancelScanAndWait()
 {
     HANDLE hThread = nullptr;
@@ -1223,6 +1301,7 @@ void WinIRFaceIDCredential::CancelScanAndWait()
         hThread = _hScanThread;
         _hScanThread = nullptr;
     }
+    ++_cancelWaiters;
     LeaveCriticalSection(&_cs);
 
     if (hThread != nullptr)
@@ -1230,6 +1309,10 @@ void WinIRFaceIDCredential::CancelScanAndWait()
         WaitForSingleObject(hThread, 2500);
         CloseHandle(hThread);
     }
+
+    EnterCriticalSection(&_cs);
+    --_cancelWaiters;
+    LeaveCriticalSection(&_cs);
 }
 
 void WinIRFaceIDCredential::EnsureAnimThreadStarted()
@@ -1499,7 +1582,7 @@ void WinIRFaceIDCredential::UpdateStatusText(const std::wstring& newText, bool u
 
     EnterCriticalSection(&_cs);
     _statusText = newText;
-    hideRetry = _scanning || _lockedOut;
+    hideRetry = HideRetryLocked();
     if (_pCredEvents != nullptr)
     {
         pEvents = _pCredEvents;
@@ -1554,8 +1637,19 @@ void WinIRFaceIDCredential::RunScan()
     {
         EnterCriticalSection(&_cs);
         _scanning = false;
+        _statusText = kStatusReadyDeferred;
+        // Selected again before the cancelled scan ended: offer a new one instead of
+        // staying on "Looking for you...". Never call LogonUI while it waits for us.
+        const bool stillShown = _selected && _cancelWaiters == 0;
         LeaveCriticalSection(&_cs);
-        SetHeroAnimState(HeroAnimState::Idle);
+        if (stillShown)
+        {
+            ShowReadyToScan();
+        }
+        else
+        {
+            SetHeroAnimState(HeroAnimState::Idle);
+        }
         return;
     }
 
@@ -1603,6 +1697,7 @@ void WinIRFaceIDCredential::RunScan()
 
     const pipe_client::VerifyStatus verifyStatus = result.status;
     const bool lockedOut = (result.reason == L"locked_out");
+    const bool passwordOutdated = (result.reason == L"password_rejected");
     result.Clear();
 
     EnterCriticalSection(&_cs);
@@ -1610,6 +1705,10 @@ void WinIRFaceIDCredential::RunScan()
     if (lockedOut)
     {
         _lockedOut = true;
+    }
+    if (passwordOutdated)
+    {
+        _passwordOutdated = true;
     }
     LeaveCriticalSection(&_cs);
 
@@ -1622,6 +1721,10 @@ void WinIRFaceIDCredential::RunScan()
     else if (lockedOut)
     {
         UpdateStatusText(kStatusLockedOut, true);
+    }
+    else if (passwordOutdated)
+    {
+        UpdateStatusText(kStatusPasswordOutdated, true);
     }
     else if (verifyStatus == pipe_client::VerifyStatus::PipeUnavailable)
     {
