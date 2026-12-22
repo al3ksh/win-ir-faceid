@@ -33,3 +33,4 @@ desktop.ini
 runtime/
 wheels/
 setup.log
+update_result.json

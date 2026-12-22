@@ -40,6 +40,9 @@ $StagingRoot = $null
 $BackupDir = $null
 $ServiceWasRunning = $false
 $PayloadTouched = $false
+$TargetChecked = $false
+$RolledBack = $false
+$RollbackWarned = $false
 $ExitCode = 0
 
 function Write-UpdateLog {
@@ -283,6 +286,41 @@ function Expand-VerifiedZipSafe {
     }
 }
 
+function Write-UpdateResult {
+    # Read by the GUI (normal users cannot read data\update.log). Best effort: never throws.
+    param(
+        [bool]$Ok,
+        [string]$ErrorText = "",
+        [bool]$WasRolledBack = $false
+    )
+    $tempPath = $null
+    try {
+        $running = $false
+        $svcNow = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if ($null -ne $svcNow) {
+            $running = $svcNow.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running
+        }
+        $json = [ordered]@{
+            ok              = $Ok
+            error           = $ErrorText
+            rolled_back     = $WasRolledBack
+            service_running = [bool]$running
+            finished_at     = [System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        } | ConvertTo-Json -Compress
+        $resultPath = Join-Path $ResolvedTarget "update_result.json"
+        $tempPath = "$resultPath.tmp"
+        [System.IO.File]::WriteAllText($tempPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tempPath -Destination $resultPath -Force -ErrorAction Stop
+    }
+    catch {
+        try {
+            Write-UpdateLog "Could not write update result: $_"
+            if ($tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+        }
+        catch { }
+    }
+}
+
 try {
     # 1. Require Administrator privileges.
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -301,6 +339,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $ResolvedTarget ".git")) {
         throw "Refusing in-place update inside a git checkout ('$ResolvedTarget')."
     }
+    $TargetChecked = $true
     if ([string]::IsNullOrWhiteSpace($ZipPath) -or -not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
         throw "Verified update archive not found: '$ZipPath'."
     }
@@ -489,10 +528,12 @@ try {
 
     Write-UpdateLog "=== WinIRFaceID update completed successfully ==="
     $ExitCode = 0
+    Write-UpdateResult -Ok $true
 }
 catch {
     Write-UpdateLog "Update failed: $_"
     $ExitCode = 1
+    $FailureText = [string]$_.Exception.Message
 
     if ($PayloadTouched -and -not [string]::IsNullOrWhiteSpace($BackupDir) -and (Test-Path -LiteralPath $BackupDir)) {
         Write-UpdateLog "Rolling back payload from backup..."
@@ -513,6 +554,7 @@ catch {
             }
         }
         catch {
+            $RollbackWarned = $true
             Write-UpdateLog "Rollback warning stopping ${ServiceName}: $_"
         }
 
@@ -525,6 +567,7 @@ catch {
                 }
             }
             catch {
+                $RollbackWarned = $true
                 Write-UpdateLog "Rollback warning for directory '$dirName': $_"
             }
         }
@@ -535,6 +578,7 @@ catch {
                     Copy-FileWithRetry -SourceFile $bakFile -DestFile (Join-Path $ResolvedTarget $fileName)
                 }
                 catch {
+                    $RollbackWarned = $true
                     Write-UpdateLog "Rollback warning for file '$fileName': $_"
                 }
             }
@@ -547,14 +591,17 @@ catch {
                 Write-UpdateLog "Re-registering restored Credential Provider DLL..."
                 & $restoredCpScript -DllPath $restoredDllPath
                 if ($LASTEXITCODE -ne 0) {
+                    $RollbackWarned = $true
                     Write-UpdateLog "Rollback warning: credential_provider\install.ps1 exited with $LASTEXITCODE."
                 }
             }
             catch {
+                $RollbackWarned = $true
                 Write-UpdateLog "Rollback warning re-registering Credential Provider DLL: $_"
             }
         }
         Write-UpdateLog "Payload rollback completed."
+        $RolledBack = -not $RollbackWarned
     }
 
     if ($ServiceWasRunning) {
@@ -582,6 +629,11 @@ catch {
         catch {
             Write-UpdateLog "Failed to restart $ServiceName during recovery: $_"
         }
+    }
+
+    # Only after the target and .git checks: nothing is written into an unchecked directory.
+    if ($TargetChecked) {
+        Write-UpdateResult -Ok $false -ErrorText $FailureText -WasRolledBack $RolledBack
     }
 }
 finally {
