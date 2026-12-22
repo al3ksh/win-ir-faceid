@@ -5,6 +5,11 @@ disabled for the whole session (tests that exercise wrapping inject a fake prote
 """
 
 import os
+import sys
+from pathlib import Path
+
+# Plain ``pytest`` (as in CI) does not put the repository root on the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 os.environ["WINIRFACEID_DISABLE_TPM"] = "1"
 # The GUI talks to the SYSTEM service by default; tests use a local, injected store.
